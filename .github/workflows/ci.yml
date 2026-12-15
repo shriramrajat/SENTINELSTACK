@@ -121,9 +121,26 @@ jobs:
 
       - name: Run k6 local benchmark
         run: |
-          docker compose -f docker-compose.prod.yml up -d
+          printf '%s\n' \
+            "ENV=production" \
+            "POSTGRES_USER=ci_bench_user" \
+            "POSTGRES_PASSWORD=ci_bench_db_pass_987654" \
+            "POSTGRES_DB=sentinel_stack" \
+            "DATABASE_URL=postgresql+asyncpg://ci_bench_user:ci_bench_db_pass_987654@db:5432/sentinel_stack" \
+            "REDIS_URL=redis://redis:6379/0" \
+            "SECRET_KEY=$(openssl rand -hex 32)" \
+            "GF_SECURITY_ADMIN_USER=ci_grafana_admin" \
+            "GF_SECURITY_ADMIN_PASSWORD=ci_grafana_pass_987654" \
+            > .env.prod
+          docker compose -f docker-compose.prod.yml --env-file .env.prod up -d
           sleep 10
           docker run --network host -v "${PWD}:/src" -w /src \
             grafana/k6 run benchmarks/k6_benchmark_script.js \
             --env TARGET_RPM=1000 \
             --env BASE_URL=http://localhost:8000
+
+      - name: Cleanup benchmark environment
+        if: always()
+        run: |
+          docker compose -f docker-compose.prod.yml --env-file .env.prod down -v || true
+          rm -f .env.prod
