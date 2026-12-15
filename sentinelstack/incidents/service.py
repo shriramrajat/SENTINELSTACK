@@ -87,17 +87,18 @@ class IncidentService:
                     analysis = await ai_service._generate_analysis(
                         new_incident, formatted_metrics  # type: ignore[arg-type]
                     )
-                    new_incident.ai_summary = (
-                        analysis.get("explanation") or analysis.get("summary", "")
-                    )
-                    new_incident.ai_action_items = json.dumps(
-                        analysis.get("mitigation_steps")
-                        or analysis.get("action_items", [])
-                    )
-                    await session.commit()
-                    print(
-                        f"INFO:    AI analysis persisted for incident {new_incident.id}"
-                    )
+                    if analysis.get("status") != "unavailable":
+                        new_incident.ai_summary = (
+                            analysis.get("explanation") or analysis.get("summary", "")
+                        )
+                        new_incident.ai_action_items = json.dumps(
+                            analysis.get("mitigation_steps")
+                            or analysis.get("action_items", [])
+                        )
+                        await session.commit()
+                        print(
+                            f"INFO:    AI analysis persisted for incident {new_incident.id}"
+                        )
                 except Exception as ai_err:
                     # AI failure must never crash the incident pipeline
                     print(f"WARN:    AI analysis failed for new incident: {ai_err}")

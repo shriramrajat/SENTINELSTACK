@@ -1,11 +1,12 @@
+import os
 import pytest
 import asyncio
+
+# Set explicit test environment before importing application settings/app.
+os.environ.setdefault("ENV", "test")
+
 from httpx import AsyncClient, ASGITransport
 from sentinelstack.gateway.main import app
-from sentinelstack.config import settings
-
-# Force test environment config
-settings.ENV = "test"
 
 # Make sure we use a session-scoped event loop for async tests
 @pytest.fixture(scope="session")
