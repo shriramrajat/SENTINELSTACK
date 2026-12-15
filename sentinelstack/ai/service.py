@@ -1,5 +1,7 @@
 import datetime
 import json
+import logging
+from typing import Optional
 from sqlalchemy import select, desc
 from sentinelstack.database import AsyncSessionLocal
 from sentinelstack.ai.llm import get_llm_provider, LLMProvider
@@ -8,15 +10,30 @@ from sentinelstack.cache import redis_client
 from sentinelstack.incidents.models import Incident
 from sentinelstack.aggregation.models import RequestMetric
 
+logger = logging.getLogger(__name__)
+
+
+class AIUnavailableError(RuntimeError):
+    """Raised when AI-dependent functionality is requested without a configured provider."""
+
+
+_AI_UNAVAILABLE_DETAIL = "AI analysis is unavailable in production because OPENAI_API_KEY is not configured."
+
 
 class AIService:
     def __init__(self):
         # Initialize LLM backend based on environment
         api_key = getattr(settings, "OPENAI_API_KEY", "") or ""
-        self.llm: LLMProvider = get_llm_provider(
+        self.llm: Optional[LLMProvider] = get_llm_provider(
             env=settings.ENV,
             api_key=api_key,
         )
+        if self.llm is None:
+            logger.warning(_AI_UNAVAILABLE_DETAIL)
+
+    @property
+    def is_ai_available(self) -> bool:
+        return self.llm is not None
 
     # ------------------------------------------------------------------
     # PUBLIC: System Status (used by /stats/status and the dashboard)
@@ -44,6 +61,17 @@ class AIService:
                     "health": "operational",
                     "summary": "All systems healthy. No active incidents.",
                     "details": None,
+                }
+
+            if not self.is_ai_available:
+                return {
+                    "health": "critical" if incident.severity == "critical" else "degraded",
+                    "summary": incident.description,
+                    "incident_id": incident.id,
+                    "analysis": {
+                        "status": "unavailable",
+                        "message": _AI_UNAVAILABLE_DETAIL,
+                    },
                 }
 
             # 2. Incident found — fetch context metrics
@@ -95,6 +123,9 @@ class AIService:
         whether an incident is active. Returns LLM-generated insights.
         Results are cached for 60 seconds to avoid redundant LLM calls.
         """
+        if not self.is_ai_available:
+            raise AIUnavailableError(_AI_UNAVAILABLE_DETAIL)
+
         cache_key = f"traffic_analysis:{minutes}m"
         cached = await redis_client.get(cache_key)
         if cached:
@@ -194,6 +225,14 @@ class AIService:
             "start_time": incident.start_time.isoformat(),
             "recent_metrics": formatted_metrics,
         }
+
+        if not self.is_ai_available:
+            return {
+                "status": "unavailable",
+                "explanation": None,
+                "summary": None,
+                "mitigation_steps": [],
+            }
 
         try:
             return await self.llm.generate_insight(system_prompt, context)

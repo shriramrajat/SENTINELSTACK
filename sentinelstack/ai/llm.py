@@ -1,7 +1,9 @@
-from typing import Protocol, Dict
+import logging
+from typing import Protocol, Dict, Optional
 import httpx
 import json
-import random
+
+logger = logging.getLogger(__name__)
 
 class LLMProvider(Protocol):
     """
@@ -82,7 +84,14 @@ class OpenAI_LLM:
                 }
 
 # Factory
-def get_llm_provider(env: str = "dev", api_key: str = "") -> LLMProvider:
-    if env == "prod" and api_key:
-        return OpenAI_LLM(api_key)
+def get_llm_provider(env: str = "dev", api_key: str = "") -> Optional[LLMProvider]:
+    normalized_env = env.strip().lower() if isinstance(env, str) else ""
+    cleaned_key = api_key.strip() if isinstance(api_key, str) else ""
+    if normalized_env in {"prod", "production"}:
+        if cleaned_key:
+            return OpenAI_LLM(cleaned_key)
+        logger.warning(
+            "AI provider unavailable in production: OPENAI_API_KEY is not configured."
+        )
+        return None
     return MockLLM()
