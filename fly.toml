@@ -7,6 +7,9 @@ primary_region = "bom"  # Mumbai — closest region to India
 [build]
   # Fly.io reads our existing multi-stage Dockerfile directly. No changes needed.
 
+[env]
+  TRUST_FLY_CLIENT_IP = "true"
+
 [deploy]
   # Run Alembic migrations before the new version goes live.
   # This guarantees schema is always in sync before traffic hits the new code.
