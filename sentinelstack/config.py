@@ -1,10 +1,12 @@
+import ipaddress
 import os
-from typing import Any, Optional
+from typing import Any, Optional, Tuple, Union
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _PROD_ENVS = frozenset({"production", "prod"})
 _ALLOWED_ENVS = frozenset({"development", "dev", "test", "production", "prod"})
+_ALLOWED_FAILURE_MODES = frozenset({"fallback", "fail_open", "fail_closed"})
 
 _DEFAULT_DATABASE_URL = "postgresql+asyncpg://sentinel_user:sentinel_password@localhost:5432/sentinel_db"
 _DEFAULT_REDIS_URL = "redis://localhost:6379/0"
@@ -52,6 +54,16 @@ class Settings(BaseSettings):
     # If not provided, AIService will use MockLLM
     OPENAI_API_KEY: Optional[str] = None
 
+    # Reverse Proxy / Client IP Trust
+    # Comma-separated IPv4/IPv6 addresses or CIDRs (e.g. "10.0.0.0/8,fdaa::/16")
+    TRUSTED_PROXIES: str = ""
+    # Enable only when deployed behind Fly Proxy (overwrites Fly-Client-IP at edge)
+    TRUST_FLY_CLIENT_IP: bool = False
+
+    # Rate Limiter Redis Failure Policy
+    RATE_LIMIT_FAILURE_MODE: str = "fallback"
+    REDIS_CIRCUIT_BREAKER_SECONDS: float = 5.0
+
     def __init__(self, **values: Any):
         # Never silently load local .env files when running in production.
         env_arg = values.get("ENV") if "ENV" in values else os.getenv("ENV", "")
@@ -64,6 +76,35 @@ class Settings(BaseSettings):
     def is_production(self) -> bool:
         return self.ENV.strip().lower() in _PROD_ENVS
 
+    @property
+    def trusted_proxy_networks(
+        self,
+    ) -> Tuple[Union[ipaddress.IPv4Network, ipaddress.IPv6Network], ...]:
+        if not self.TRUSTED_PROXIES.strip():
+            return ()
+        return tuple(
+            ipaddress.ip_network(entry.strip(), strict=False)
+            for entry in self.TRUSTED_PROXIES.split(",")
+        )
+
+    @field_validator("TRUSTED_PROXIES")
+    @classmethod
+    def validate_trusted_proxies(cls, v: str) -> str:
+        if not isinstance(v, str):
+            raise ValueError("TRUSTED_PROXIES must be a comma-separated string of IPs or CIDRs.")
+        stripped = v.strip()
+        if not stripped:
+            return ""
+        for item in stripped.split(","):
+            entry = item.strip()
+            if not entry:
+                raise ValueError("TRUSTED_PROXIES contains an empty entry.")
+            try:
+                ipaddress.ip_network(entry, strict=False)
+            except ValueError as exc:
+                raise ValueError(f"Invalid TRUSTED_PROXIES entry '{entry}': {exc}") from exc
+        return stripped
+
     @field_validator("ENV")
     @classmethod
     def validate_env(cls, v: str) -> str:
@@ -75,6 +116,27 @@ class Settings(BaseSettings):
                 f"Invalid ENV '{v}'. Must be one of: {', '.join(sorted(_ALLOWED_ENVS))}."
             )
         return v.strip()
+
+    @field_validator("RATE_LIMIT_FAILURE_MODE")
+    @classmethod
+    def validate_rate_limit_failure_mode(cls, v: str) -> str:
+        if not isinstance(v, str) or not v.strip():
+            raise ValueError(
+                "RATE_LIMIT_FAILURE_MODE must be one of: fallback, fail_open, fail_closed."
+            )
+        normalized = v.strip().lower()
+        if normalized not in _ALLOWED_FAILURE_MODES:
+            raise ValueError(
+                f"Invalid RATE_LIMIT_FAILURE_MODE '{v}'. Must be one of: {', '.join(sorted(_ALLOWED_FAILURE_MODES))}."
+            )
+        return normalized
+
+    @field_validator("REDIS_CIRCUIT_BREAKER_SECONDS")
+    @classmethod
+    def validate_circuit_breaker_seconds(cls, v: float) -> float:
+        if v < 0:
+            raise ValueError("REDIS_CIRCUIT_BREAKER_SECONDS must be >= 0.")
+        return float(v)
 
     @field_validator("DATABASE_URL", mode="before")
     @classmethod
