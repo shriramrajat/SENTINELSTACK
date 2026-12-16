@@ -67,4 +67,17 @@ async def test_rate_limiter_trigger(client):
 
     # If we made 20 requests and didn't hit rate limit, warn but pass
     # (Rate limits might be loose in test env)
-    assert True 
+    assert True
+
+
+@pytest.mark.asyncio
+async def test_metrics_collapses_unmatched_routes(client):
+    """Verify arbitrary 404 paths do not create unbounded Prometheus label series."""
+    probe_path = "/nonexistent-probe-id-987654321"
+    resp_404 = await client.get(probe_path)
+    assert resp_404.status_code == 404
+
+    metrics_resp = await client.get("/metrics")
+    assert metrics_resp.status_code == 200
+    assert probe_path not in metrics_resp.text
+    assert 'path="unmatched"' in metrics_resp.text
