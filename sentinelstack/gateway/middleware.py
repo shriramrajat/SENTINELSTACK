@@ -2,71 +2,79 @@ import uuid
 import time
 import datetime
 
+from redis.exceptions import RedisError
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
+from starlette.routing import Match
 from jose import jwt, JWTError
 
 from sentinelstack.config import settings
+from sentinelstack.gateway.client_ip import resolve_client_ip
 from sentinelstack.gateway.context import RequestCtx, set_context, reset_context
+from sentinelstack.rate_limit.resilience import (
+    MAX_FALLBACK_IPS,
+    FALLBACK_RATES,
+    check_emergency_limit,
+    RedisCircuitBreaker,
+)
 from sentinelstack.rate_limit.service import rate_limiter
 from sentinelstack.logging.service import log_service
 from sentinelstack.monitoring.metrics import (
     HTTP_REQUESTS_TOTAL,
     HTTP_REQUEST_DURATION_SECONDS,
     RATE_LIMIT_HITS,
+    RATE_LIMIT_REDIS_FAILURES_TOTAL,
+    RATE_LIMIT_FALLBACK_TOTAL,
     SYSTEM_ERRORS,
     LOG_QUEUE_SIZE
 )
 
-# ---------------------------------------------------------------------------
-# Emergency In-Memory Fallback Rate Limiter
-# Used when Redis is unavailable. Bounded to MAX_FALLBACK_IPS entries to
-# prevent unbounded memory growth from unique IPs during a Redis outage.
-# ---------------------------------------------------------------------------
-MAX_FALLBACK_IPS = 10_000
-FALLBACK_RATES: dict = {}  # ip -> {"tokens": float, "last_refill": float}
+redis_circuit_breaker = RedisCircuitBreaker(
+    cooldown_seconds=settings.REDIS_CIRCUIT_BREAKER_SECONDS
+)
 
 
-def check_emergency_limit(ip: str) -> bool:
+def resolve_route_label(request: Request) -> str:
     """
-    Token-bucket fallback that runs entirely in local memory.
-    Allows 10 requests per 60 seconds per IP.
-    Evicts the oldest tracked IP when the cap is reached (insertion-order eviction).
+    Resolve a bounded Prometheus route template for `request`.
+    Returns the matched FastAPI/Starlette route path (e.g. '/auth/login',
+    '/admin/users/{user_id}') or 'unmatched' for 404/unrouted paths so raw URLs
+    never create unbounded metric cardinality.
     """
-    now = time.time()
+    route = request.scope.get("route")
+    route_path = getattr(route, "path", None)
+    if route_path:
+        return route_path
 
-    if ip not in FALLBACK_RATES:
-        if len(FALLBACK_RATES) >= MAX_FALLBACK_IPS:
-            # Python dicts are insertion-ordered since 3.7 — evict the oldest
-            FALLBACK_RATES.pop(next(iter(FALLBACK_RATES)))
-        FALLBACK_RATES[ip] = {"tokens": 10.0, "last_refill": now}
+    app = request.scope.get("app")
+    router = getattr(app, "router", None)
+    routes = getattr(router, "routes", None)
+    if routes:
+        for candidate in routes:
+            try:
+                match, _ = candidate.matches(request.scope)
+            except Exception:
+                continue
+            if match == Match.FULL:
+                candidate_path = getattr(candidate, "path", None)
+                if candidate_path:
+                    return candidate_path
 
-    state = FALLBACK_RATES[ip]
-
-    # Refill tokens (10 per 60 seconds)
-    delta = max(0.0, now - state["last_refill"])
-    tokens = min(10.0, state["tokens"] + (delta * (10.0 / 60.0)))
-
-    if tokens >= 1.0:
-        state["tokens"] = tokens - 1.0
-        state["last_refill"] = now
-        return True  # Allowed
-
-    state["tokens"] = tokens
-    state["last_refill"] = now
-    return False  # Blocked
+    return "unmatched"
 
 
 class RequestContextMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         start_time = time.time()
 
-        # 1. Generate Request ID & IP
+        # 1. Generate Request ID & Resolve Trusted Client IP
         request_id = str(uuid.uuid4())
-        client_ip = request.client.host if request.client else "127.0.0.1"
-        if "x-forwarded-for" in request.headers:
-            client_ip = request.headers["x-forwarded-for"].split(",")[0].strip()
+        client_ip = resolve_client_ip(
+            request,
+            settings.trusted_proxy_networks,
+            trust_fly_client_ip=settings.TRUST_FLY_CLIENT_IP,
+        )
 
         # 2. Attempt Identity Extraction (Optimistic — failures are silent)
         user_id = None
@@ -102,6 +110,7 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
         ctx_token = set_context(ctx)
 
         status_code = 500
+        used_fallback_limiter = False
 
         try:
             # 4. Rate Limit Check (Identity-Aware)
@@ -110,38 +119,73 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
             if ctx.path not in ["/health", "/docs", "/openapi.json", "/metrics"] and \
                not ctx.path.startswith(("/stats", "/dashboard", "/static")):
 
-                # Fail-open circuit breaker: if Redis is down, fall back to local memory
-                try:
-                    allowed, headers = await rate_limiter.check_request(ctx)
-                    if not allowed:
-                        status_code = 429
-                        RATE_LIMIT_HITS.labels(path=ctx.path).inc()
+                redis_unavailable = False
+                if await redis_circuit_breaker.should_attempt_redis():
+                    try:
+                        allowed, headers = await rate_limiter.check_request(ctx)
+                        await redis_circuit_breaker.record_success()
+                        if not allowed:
+                            status_code = 429
+                            RATE_LIMIT_HITS.labels(path=resolve_route_label(request)).inc()
+                            return JSONResponse(
+                                status_code=429,
+                                content={"detail": "Rate limit exceeded"},
+                                headers=headers,
+                            )
+                    except (RedisError, TimeoutError, ConnectionError, OSError) as exc:
+                        RATE_LIMIT_REDIS_FAILURES_TOTAL.inc()
+                        await redis_circuit_breaker.record_failure(exc)
+                        redis_unavailable = True
+                    except BaseException:
+                        await redis_circuit_breaker.release_probe()
+                        raise
+                else:
+                    redis_unavailable = True
+
+                if redis_unavailable:
+                    mode = settings.RATE_LIMIT_FAILURE_MODE
+                    if mode == "fail_closed":
+                        status_code = 503
+                        RATE_LIMIT_FALLBACK_TOTAL.labels(mode="fail_closed", outcome="rejected").inc()
+                        retry_after = str(max(1, int(settings.REDIS_CIRCUIT_BREAKER_SECONDS)))
                         return JSONResponse(
-                            status_code=429,
-                            content={"detail": "Rate limit exceeded"},
-                            headers=headers
+                            status_code=503,
+                            content={"detail": "Rate limiting service unavailable."},
+                            headers={"Retry-After": retry_after},
                         )
-                except Exception:
-                    # Redis failed — activate emergency in-memory limiter
-                    if not check_emergency_limit(ctx.client_ip):
-                        RATE_LIMIT_HITS.labels(path=ctx.path).inc()
-                        return JSONResponse(
-                            status_code=429,
-                            content={"detail": "Emergency rate limit exceeded. Service degraded."},
-                            headers={"X-RateLimit-Fallback": "True"}
-                        )
+                    if mode == "fail_open":
+                        RATE_LIMIT_FALLBACK_TOTAL.labels(mode="fail_open", outcome="allowed").inc()
+                    else:
+                        used_fallback_limiter = True
+                        if not check_emergency_limit(ctx.client_ip):
+                            status_code = 429
+                            RATE_LIMIT_HITS.labels(path=resolve_route_label(request)).inc()
+                            RATE_LIMIT_FALLBACK_TOTAL.labels(mode="fallback", outcome="rejected").inc()
+                            return JSONResponse(
+                                status_code=429,
+                                content={"detail": "Emergency rate limit exceeded. Service degraded."},
+                                headers={
+                                    "X-RateLimit-Fallback": "True",
+                                    "X-RateLimit-Limit": "10",
+                                    "X-RateLimit-Remaining": "0",
+                                    "Retry-After": "6",
+                                },
+                            )
+                        RATE_LIMIT_FALLBACK_TOTAL.labels(mode="fallback", outcome="allowed").inc()
 
             # 5. Process Request
             response = await call_next(request)
             status_code = response.status_code
             response.headers["X-Request-ID"] = request_id
+            if used_fallback_limiter:
+                response.headers["X-RateLimit-Fallback"] = "True"
             return response
 
         except Exception as exc:
             # 6. Capture internal errors
             status_code = 500
             SYSTEM_ERRORS.labels(
-                path=ctx.path,
+                path=resolve_route_label(request),
                 error_type=type(exc).__name__
             ).inc()
             raise exc
@@ -149,16 +193,17 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
         finally:
             # 7. Metrics & Logging (always runs)
             duration = time.time() - start_time
+            route_label = resolve_route_label(request)
 
             HTTP_REQUESTS_TOTAL.labels(
                 method=ctx.method,
-                path=ctx.path,
+                path=route_label,
                 status_code=status_code
             ).inc()
 
             HTTP_REQUEST_DURATION_SECONDS.labels(
                 method=ctx.method,
-                path=ctx.path
+                path=route_label
             ).observe(duration)
 
             # Snapshot log queue depth for the gauge

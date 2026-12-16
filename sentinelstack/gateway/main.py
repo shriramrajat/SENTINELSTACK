@@ -1,42 +1,78 @@
 import asyncio
+from contextlib import asynccontextmanager, suppress
+import logging
 from fastapi import FastAPI, Response
-from contextlib import asynccontextmanager
-from sentinelstack.config import settings
-from sentinelstack.auth.router import router as auth_router
-from sentinelstack.gateway.middleware import RequestContextMiddleware
-from sentinelstack.gateway.context import get_context
-from sentinelstack.logging.service import log_service
-from sentinelstack.stats.router import router as stats_router
-from sentinelstack.admin.router import router as admin_router
 from fastapi.staticfiles import StaticFiles
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+
+from sentinelstack.admin.router import router as admin_router
+from sentinelstack.aggregation.service import aggregation_service
 from sentinelstack.ai.router import router as ai_router
-from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
+from sentinelstack.auth.router import router as auth_router
+from sentinelstack.config import settings
+from sentinelstack.gateway.context import get_context
+from sentinelstack.gateway.middleware import RequestContextMiddleware
+from sentinelstack.logging.service import log_service
+from sentinelstack.monitoring.logging import SensitiveDataFilter
+from sentinelstack.stats.router import router as stats_router
+
+logger = logging.getLogger(__name__)
+logging.getLogger("sentinelstack").addFilter(SensitiveDataFilter())
+
+WORKER_SHUTDOWN_TIMEOUT_SECONDS = 10.0
+
+
+async def _stop_worker_task(task: asyncio.Task, name: str, timeout: float) -> None:
+    if task.done():
+        with suppress(asyncio.CancelledError):
+            await task
+        return
+    try:
+        await asyncio.wait_for(task, timeout=timeout)
+    except asyncio.TimeoutError:
+        logger.warning("%s worker did not exit within %.1fs; cancelling.", name, timeout)
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+    except asyncio.CancelledError:
+        with suppress(asyncio.CancelledError):
+            await task
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup
-    print(f"INFO:    Starting {settings.APP_NAME}")
-    
-    # Start Log Worker Task
-    task_log = asyncio.create_task(log_service.worker())
-    
-    # Start Aggregation Worker Task
-    from sentinelstack.aggregation.service import aggregation_service
-    task_agg = asyncio.create_task(aggregation_service.worker())
-    
-    yield
-    
-    # Shutdown
-    print(f"INFO:    Shutting down {settings.APP_NAME}")
-    log_service.is_running = False
-    aggregation_service.is_running = False
-    await task_log
-    # We don't await aggregation task because it sleeps for long periods
-    task_agg.cancel() 
+    logger.info("Starting %s (env=%s)", settings.APP_NAME, settings.ENV)
+
+    existing_tasks = getattr(app.state, "worker_tasks", None) or {}
+    task_log = existing_tasks.get("log")
+    if task_log is None or task_log.done():
+        log_service.prepare_start()
+        task_log = asyncio.create_task(log_service.worker(), name="sentinelstack-log-worker")
+
+    task_agg = existing_tasks.get("aggregation")
+    if task_agg is None or task_agg.done():
+        aggregation_service.prepare_start()
+        task_agg = asyncio.create_task(
+            aggregation_service.worker(), name="sentinelstack-aggregation-worker"
+        )
+
+    app.state.worker_tasks = {"log": task_log, "aggregation": task_agg}
+
+    try:
+        yield
+    finally:
+        logger.info("Shutting down %s", settings.APP_NAME)
+        log_service.request_stop()
+        aggregation_service.request_stop()
+
+        await _stop_worker_task(task_log, "Log", WORKER_SHUTDOWN_TIMEOUT_SECONDS)
+        await _stop_worker_task(task_agg, "Aggregation", WORKER_SHUTDOWN_TIMEOUT_SECONDS)
+        app.state.worker_tasks = {}
+
 
 app = FastAPI(
     title=settings.APP_NAME,
-    lifespan=lifespan
+    lifespan=lifespan,
 )
 
 app.add_middleware(RequestContextMiddleware)
@@ -49,6 +85,7 @@ app.include_router(admin_router)
 # Mount static files for dashboard (ensure directory exists)
 app.mount("/dashboard", StaticFiles(directory="sentinelstack/static", html=True), name="static")
 
+
 @app.get("/health")
 async def health_check():
     """
@@ -59,8 +96,9 @@ async def health_check():
         "status": "active",
         "env": settings.ENV,
         "request_id": ctx.request_id if ctx else "unknown",
-        "your_ip": ctx.client_ip if ctx else "unknown"
+        "your_ip": ctx.client_ip if ctx else "unknown",
     }
+
 
 @app.get("/metrics")
 async def metrics():
