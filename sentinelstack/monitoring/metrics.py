@@ -104,3 +104,38 @@ REDIS_CIRCUIT_BREAKER_TRANSITIONS_TOTAL = _get_or_create_counter(
     "Total Redis circuit breaker state transitions",
     ["to_state"],
 )
+
+# ---------------------------------------------------------
+# GATEWAY REVERSE PROXY METRICS (Bounded Cardinality)
+# ---------------------------------------------------------
+
+GATEWAY_PROXY_REQUESTS_TOTAL = _get_or_create_counter(
+    "gateway_proxy_requests_total",
+    "Total upstream proxy requests by route, upstream, method, and status class",
+    ["route_id", "upstream_id", "method", "status_class"],
+)
+
+GATEWAY_PROXY_REQUEST_DURATION_SECONDS = _get_or_create_histogram(
+    "gateway_proxy_request_duration_seconds",
+    "Upstream proxy request duration in seconds",
+    ["route_id", "upstream_id", "method"],
+    buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0),
+)
+
+GATEWAY_UPSTREAM_ERRORS_TOTAL = _get_or_create_counter(
+    "gateway_upstream_errors_total",
+    "Total upstream proxy failures by route, upstream, and bounded failure category",
+    ["route_id", "upstream_id", "error_type"],
+)
+
+GATEWAY_UPSTREAM_TIMEOUTS_TOTAL = _get_or_create_counter(
+    "gateway_upstream_timeouts_total",
+    "Total upstream proxy timeouts by route and upstream",
+    ["route_id", "upstream_id"],
+)
+
+GATEWAY_ACTIVE_PROXY_REQUESTS = _get_or_create_gauge(
+    "gateway_active_proxy_requests",
+    "Current number of in-flight upstream proxy requests",
+    ["route_id", "upstream_id"],
+)

@@ -39,12 +39,18 @@ def resolve_route_label(request: Request) -> str:
     """
     Resolve a bounded Prometheus route template for `request`.
     Returns the matched FastAPI/Starlette route path (e.g. '/auth/login',
-    '/admin/users/{user_id}') or 'unmatched' for 404/unrouted paths so raw URLs
-    never create unbounded metric cardinality.
+    '/admin/users/{user_id}'), the matched proxy route prefix, or 'unmatched'
+    for 404/unrouted paths so raw URLs never create unbounded metric cardinality.
     """
+    proxy_label = getattr(request.state, "proxy_route_label", None)
+    if proxy_label:
+        return proxy_label
+
     route = request.scope.get("route")
     route_path = getattr(route, "path", None)
     if route_path:
+        if route_path == "/{full_path:path}":
+            return "unmatched"
         return route_path
 
     app = request.scope.get("app")

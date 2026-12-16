@@ -64,6 +64,17 @@ class Settings(BaseSettings):
     RATE_LIMIT_FAILURE_MODE: str = "fallback"
     REDIS_CIRCUIT_BREAKER_SECONDS: float = 5.0
 
+    # Reverse Proxy & Upstream Routing (Operator-controlled JSON arrays)
+    PROXY_UPSTREAMS: str = ""
+    PROXY_ROUTES: str = ""
+    PROXY_CONNECT_TIMEOUT_SECONDS: float = 5.0
+    PROXY_READ_TIMEOUT_SECONDS: float = 30.0
+    PROXY_WRITE_TIMEOUT_SECONDS: float = 30.0
+    PROXY_POOL_TIMEOUT_SECONDS: float = 5.0
+    PROXY_MAX_CONNECTIONS: int = 100
+    PROXY_MAX_KEEPALIVE_CONNECTIONS: int = 20
+    PROXY_KEEPALIVE_EXPIRY_SECONDS: float = 30.0
+
     def __init__(self, **values: Any):
         # Never silently load local .env files when running in production.
         env_arg = values.get("ENV") if "ENV" in values else os.getenv("ENV", "")
@@ -138,6 +149,30 @@ class Settings(BaseSettings):
             raise ValueError("REDIS_CIRCUIT_BREAKER_SECONDS must be >= 0.")
         return float(v)
 
+    @field_validator(
+        "PROXY_CONNECT_TIMEOUT_SECONDS",
+        "PROXY_READ_TIMEOUT_SECONDS",
+        "PROXY_WRITE_TIMEOUT_SECONDS",
+        "PROXY_POOL_TIMEOUT_SECONDS",
+        "PROXY_KEEPALIVE_EXPIRY_SECONDS",
+    )
+    @classmethod
+    def validate_positive_proxy_floats(cls, v: float) -> float:
+        if v <= 0:
+            raise ValueError("Proxy timeout and keepalive settings must be > 0.")
+        return float(v)
+
+    @field_validator("PROXY_MAX_CONNECTIONS", "PROXY_MAX_KEEPALIVE_CONNECTIONS")
+    @classmethod
+    def validate_positive_proxy_ints(cls, v: int) -> int:
+        if v <= 0:
+            raise ValueError("Proxy connection pool limits must be > 0.")
+        return int(v)
+
+    def build_route_registry(self):
+        from sentinelstack.proxy.config import RouteRegistry
+        return RouteRegistry.from_json_strings(self.PROXY_UPSTREAMS, self.PROXY_ROUTES)
+
     @field_validator("DATABASE_URL", mode="before")
     @classmethod
     def coerce_database_url(cls, v: str) -> str:
@@ -203,6 +238,12 @@ class Settings(BaseSettings):
         if errors:
             raise ValueError("Invalid production configuration: " + " ".join(errors))
 
+        return self
+
+    @model_validator(mode="after")
+    def validate_proxy_routing_config(self) -> "Settings":
+        # Validate PROXY_UPSTREAMS and PROXY_ROUTES eagerly at startup.
+        self.build_route_registry()
         return self
 
 

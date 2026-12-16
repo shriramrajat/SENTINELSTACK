@@ -14,6 +14,8 @@ from sentinelstack.gateway.context import get_context
 from sentinelstack.gateway.middleware import RequestContextMiddleware
 from sentinelstack.logging.service import log_service
 from sentinelstack.monitoring.logging import SensitiveDataFilter
+from sentinelstack.proxy.router import router as proxy_router
+from sentinelstack.proxy.service import create_proxy_client
 from sentinelstack.stats.router import router as stats_router
 
 logger = logging.getLogger(__name__)
@@ -57,6 +59,9 @@ async def lifespan(app: FastAPI):
         )
 
     app.state.worker_tasks = {"log": task_log, "aggregation": task_agg}
+    app.state.route_registry = settings.build_route_registry()
+    proxy_client = create_proxy_client()
+    app.state.proxy_client = proxy_client
 
     try:
         yield
@@ -68,6 +73,14 @@ async def lifespan(app: FastAPI):
         await _stop_worker_task(task_log, "Log", WORKER_SHUTDOWN_TIMEOUT_SECONDS)
         await _stop_worker_task(task_agg, "Aggregation", WORKER_SHUTDOWN_TIMEOUT_SECONDS)
         app.state.worker_tasks = {}
+
+        if getattr(app.state, "proxy_client", None) is not None:
+            try:
+                await app.state.proxy_client.aclose()
+            except Exception:
+                logger.exception("Error closing proxy HTTP client during shutdown.")
+            finally:
+                app.state.proxy_client = None
 
 
 app = FastAPI(
@@ -107,3 +120,9 @@ async def metrics():
     Scraped by Prometheus server every 15s.
     """
     return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
+
+# Catch-all reverse proxy router MUST be registered last so built-in
+# gateway endpoints (/health, /metrics, /auth, /stats, /ai, /admin, /dashboard)
+# always take precedence.
+app.include_router(proxy_router)

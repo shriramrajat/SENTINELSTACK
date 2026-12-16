@@ -23,6 +23,11 @@ SentinelStack exposes Prometheus metrics at `GET /metrics` (scraped every 5s in 
 | `aggregation_failures_total` | Counter | *(none)* | Failed background metric aggregation runs. |
 | `worker_running` | Gauge | `worker` | Background worker health (`worker` ∈ `log`, `aggregation`; `1` = running, `0` = stopped). |
 | `system_unhandled_errors_total` | Counter | `path`, `error_type` | Unhandled exceptions reaching middleware error handling (`500`). |
+| `gateway_proxy_requests_total` | Counter | `route_id`, `upstream_id`, `method`, `status_class` | Total proxied requests by route, upstream, method, and status class (`2xx`, `4xx`, `5xx`). |
+| `gateway_proxy_request_duration_seconds` | Histogram | `route_id`, `upstream_id`, `method` | Upstream proxy request latency in seconds. |
+| `gateway_upstream_errors_total` | Counter | `route_id`, `upstream_id`, `error_type` | Upstream proxy failures (`timeout`, `connect_error`, `request_error`, `stream_error`). |
+| `gateway_upstream_timeouts_total` | Counter | `route_id`, `upstream_id` | Upstream proxy timeouts (`504`). |
+| `gateway_active_proxy_requests` | Gauge | `route_id`, `upstream_id` | Current in-flight upstream proxy requests. |
 
 ## Dashboard Interpretation
 - **Traffic & Error Rate:** Use `rate(http_requests_total[1m])` grouped by `status_code` (`5xx` vs `429` vs `2xx`).
