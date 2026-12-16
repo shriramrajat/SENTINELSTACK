@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import time
-from typing import AsyncIterator, Optional
+from typing import AsyncIterator, Optional, Union
 import httpx
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
@@ -10,8 +10,12 @@ from sentinelstack.config import settings
 from sentinelstack.gateway.context import get_context
 from sentinelstack.monitoring.metrics import (
     GATEWAY_ACTIVE_PROXY_REQUESTS,
+    GATEWAY_NO_HEALTHY_UPSTREAM_TOTAL,
+    GATEWAY_PROXY_FAILOVERS_TOTAL,
+    GATEWAY_PROXY_INSTANCE_REQUESTS_TOTAL,
     GATEWAY_PROXY_REQUEST_DURATION_SECONDS,
     GATEWAY_PROXY_REQUESTS_TOTAL,
+    GATEWAY_PROXY_RETRIES_TOTAL,
     GATEWAY_UPSTREAM_ERRORS_TOTAL,
     GATEWAY_UPSTREAM_TIMEOUTS_TOTAL,
 )
@@ -20,8 +24,11 @@ from sentinelstack.proxy.headers import (
     build_upstream_headers,
     filter_upstream_response_headers,
 )
+from sentinelstack.proxy.upstream import UpstreamInstanceState, UpstreamPool
 
 logger = logging.getLogger(__name__)
+
+MAX_RETRYABLE_BODY_BYTES = 1_048_576  # 1 MiB
 
 
 def _status_class(status_code: int) -> str:
@@ -93,15 +100,18 @@ def _has_request_body(request: Request) -> bool:
     return False
 
 
-def _build_target_url(request: Request, matched: MatchedRoute) -> str:
+def _build_target_url(
+    request: Request,
+    matched: MatchedRoute,
+    instance_base_url: str,
+) -> str:
     incoming_path = get_raw_request_path(request)
-
     rewritten = rewrite_request_path(
         incoming_path=incoming_path,
         matched_prefix=matched.matched_prefix,
         rewrite_prefix=matched.route.rewrite_prefix,
     )
-    target = f"{matched.upstream.base_url}{rewritten}"
+    target = f"{instance_base_url}{rewritten}"
     query = request.url.query
     if query:
         target = f"{target}?{query}"
@@ -109,13 +119,14 @@ def _build_target_url(request: Request, matched: MatchedRoute) -> str:
 
 
 class ProxyService:
-    """Executes streaming HTTP reverse-proxy requests against configured upstreams."""
+    """Executes streaming HTTP reverse-proxy requests with load balancing, circuit breaking, and safe retries."""
 
     async def forward(
         self,
         request: Request,
         matched: MatchedRoute,
         client: httpx.AsyncClient,
+        pool: Optional[UpstreamPool] = None,
     ) -> Response:
         route_id = matched.route.id
         upstream_id = matched.upstream.id
@@ -124,166 +135,288 @@ class ProxyService:
         request_id = ctx.request_id if ctx else "unknown"
         client_ip = ctx.client_ip if ctx else "unknown"
 
-        target_url = _build_target_url(request, matched)
-        req_headers = build_upstream_headers(
-            request.headers,
-            upstream_base_url=matched.upstream.base_url,
-            client_ip=client_ip,
-            request_id=request_id,
-            request_scheme=request.url.scheme,
-            preserve_host=matched.upstream.preserve_host,
-            forward_auth_headers=matched.upstream.forward_auth_headers,
-        )
+        active_pool = pool or UpstreamPool(matched.upstream)
+        has_body = _has_request_body(request)
+        is_chunked = "transfer-encoding" in request.headers
+        method_retryable = method in matched.route.retry_methods and matched.route.max_retries > 0
 
-        body_stream: Optional[AsyncIterator[bytes]] = None
-        if _has_request_body(request):
-            body_stream = _iter_request_body(request)
+        buffered_body: Optional[bytes] = None
+        can_retry = False
 
+        if method_retryable:
+            if not has_body:
+                can_retry = True
+            elif not is_chunked:
+                raw_cl = request.headers.get("content-length")
+                try:
+                    cl_val = int(raw_cl) if raw_cl is not None else -1
+                except ValueError:
+                    cl_val = -1
+                if 0 < cl_val <= MAX_RETRYABLE_BODY_BYTES:
+                    buffered_body = await request.body()
+                    can_retry = True
+
+        max_attempts = 1 + (matched.route.max_retries if can_retry else 0)
+        tried_instances: set[str] = set()
+        last_failure_response: Optional[Response] = None
         timeout = resolve_timeout(matched)
-        upstream_req = client.build_request(
-            method=method,
-            url=target_url,
-            headers=req_headers,
-            content=body_stream,
-            timeout=timeout,
-        )
+        overall_start = time.monotonic()
 
-        start = time.monotonic()
-        GATEWAY_ACTIVE_PROXY_REQUESTS.labels(
-            route_id=route_id, upstream_id=upstream_id
-        ).inc()
-        stream_handed_off = False
+        for attempt in range(max_attempts):
+            instance: Optional[UpstreamInstanceState] = await active_pool.select_instance(
+                exclude_ids=tried_instances
+            )
+            if instance is None:
+                if attempt == 0:
+                    GATEWAY_NO_HEALTHY_UPSTREAM_TOTAL.labels(upstream_id=upstream_id).inc()
+                    GATEWAY_PROXY_REQUESTS_TOTAL.labels(
+                        route_id=route_id,
+                        upstream_id=upstream_id,
+                        method=method,
+                        status_class="5xx",
+                    ).inc()
+                    logger.warning(
+                        "No healthy upstream available request_id=%s route_id=%s upstream_id=%s method=%s status=503",
+                        request_id,
+                        route_id,
+                        upstream_id,
+                        method,
+                    )
+                    return JSONResponse(
+                        status_code=503,
+                        content={"detail": "No healthy upstream instances available."},
+                    )
+                break
 
-        try:
-            upstream_resp = await client.send(upstream_req, stream=True)
-            stream_handed_off = True
-        except httpx.TimeoutException as exc:
-            duration = time.monotonic() - start
-            GATEWAY_UPSTREAM_TIMEOUTS_TOTAL.labels(
-                route_id=route_id, upstream_id=upstream_id
-            ).inc()
-            GATEWAY_UPSTREAM_ERRORS_TOTAL.labels(
-                route_id=route_id, upstream_id=upstream_id, error_type="timeout"
-            ).inc()
-            GATEWAY_PROXY_REQUESTS_TOTAL.labels(
-                route_id=route_id,
-                upstream_id=upstream_id,
-                method=method,
-                status_class="5xx",
-            ).inc()
-            GATEWAY_PROXY_REQUEST_DURATION_SECONDS.labels(
-                route_id=route_id, upstream_id=upstream_id, method=method
-            ).observe(duration)
-            logger.warning(
-                "Proxy timeout request_id=%s route_id=%s upstream_id=%s method=%s status=504 duration_ms=%.2f failure_category=timeout exc=%s",
-                request_id,
-                route_id,
-                upstream_id,
-                method,
-                duration * 1000,
-                type(exc).__name__,
-            )
-            return JSONResponse(
-                status_code=504,
-                content={"detail": "Upstream request timed out."},
-            )
-        except httpx.RequestError as exc:
-            duration = time.monotonic() - start
-            error_cat = "connect_error" if isinstance(exc, httpx.ConnectError) else "request_error"
-            GATEWAY_UPSTREAM_ERRORS_TOTAL.labels(
-                route_id=route_id, upstream_id=upstream_id, error_type=error_cat
-            ).inc()
-            GATEWAY_PROXY_REQUESTS_TOTAL.labels(
-                route_id=route_id,
-                upstream_id=upstream_id,
-                method=method,
-                status_class="5xx",
-            ).inc()
-            GATEWAY_PROXY_REQUEST_DURATION_SECONDS.labels(
-                route_id=route_id, upstream_id=upstream_id, method=method
-            ).observe(duration)
-            logger.warning(
-                "Proxy upstream failure request_id=%s route_id=%s upstream_id=%s method=%s status=502 duration_ms=%.2f failure_category=%s exc=%s",
-                request_id,
-                route_id,
-                upstream_id,
-                method,
-                duration * 1000,
-                error_cat,
-                type(exc).__name__,
-            )
-            return JSONResponse(
-                status_code=502,
-                content={"detail": "Upstream service unavailable."},
-            )
-        finally:
-            if not stream_handed_off:
-                GATEWAY_ACTIVE_PROXY_REQUESTS.labels(
+            tried_instances.add(instance.config.id)
+            if attempt > 0:
+                GATEWAY_PROXY_RETRIES_TOTAL.labels(
                     route_id=route_id, upstream_id=upstream_id
-                ).dec()
-
-        decoded_raw = [
-            (
-                k.decode("latin-1") if isinstance(k, bytes) else k,
-                v.decode("latin-1") if isinstance(v, bytes) else v,
-            )
-            for k, v in upstream_resp.headers.raw
-        ]
-        resp_headers = filter_upstream_response_headers(decoded_raw)
-
-        async def _stream_body() -> AsyncIterator[bytes]:
-            failure_cat = "none"
-            try:
-                async for chunk in upstream_resp.aiter_raw():
-                    yield chunk
-            except asyncio.CancelledError:
-                failure_cat = "client_cancelled"
-                raise
-            except (httpx.StreamClosed, httpx.ReadError, httpx.RemoteProtocolError) as exc:
-                failure_cat = "stream_error"
-                GATEWAY_UPSTREAM_ERRORS_TOTAL.labels(
-                    route_id=route_id, upstream_id=upstream_id, error_type="stream_error"
                 ).inc()
-                logger.warning(
-                    "Upstream stream interrupted request_id=%s route_id=%s upstream_id=%s exc=%s",
+                GATEWAY_PROXY_FAILOVERS_TOTAL.labels(
+                    route_id=route_id, upstream_id=upstream_id
+                ).inc()
+                logger.info(
+                    "Proxy failover retry request_id=%s route_id=%s upstream_id=%s instance_id=%s attempt=%d",
                     request_id,
                     route_id,
                     upstream_id,
-                    type(exc).__name__,
+                    instance.config.id,
+                    attempt + 1,
                 )
-            finally:
-                await upstream_resp.aclose()
-                duration = time.monotonic() - start
-                GATEWAY_ACTIVE_PROXY_REQUESTS.labels(
+
+            target_url = _build_target_url(request, matched, instance.config.base_url)
+            req_headers = build_upstream_headers(
+                request.headers,
+                upstream_base_url=instance.config.base_url,
+                client_ip=client_ip,
+                request_id=request_id,
+                request_scheme=request.url.scheme,
+                preserve_host=matched.upstream.preserve_host,
+                forward_auth_headers=matched.upstream.forward_auth_headers,
+            )
+
+            body_content: Optional[Union[bytes, AsyncIterator[bytes]]] = None
+            if buffered_body is not None:
+                body_content = buffered_body
+            elif has_body:
+                body_content = _iter_request_body(request)
+
+            upstream_req = client.build_request(
+                method=method,
+                url=target_url,
+                headers=req_headers,
+                content=body_content,
+                timeout=timeout,
+            )
+
+            GATEWAY_ACTIVE_PROXY_REQUESTS.labels(
+                route_id=route_id, upstream_id=upstream_id
+            ).inc()
+            stream_handed_off = False
+
+            try:
+                upstream_resp = await client.send(upstream_req, stream=True)
+                stream_handed_off = True
+            except httpx.TimeoutException as exc:
+                await instance.circuit_breaker.record_failure(type(exc).__name__)
+                is_connect_timeout = isinstance(exc, (httpx.ConnectTimeout, httpx.PoolTimeout))
+                retryable_failure = can_retry and (is_connect_timeout or matched.route.retry_on_timeout)
+                GATEWAY_UPSTREAM_TIMEOUTS_TOTAL.labels(
                     route_id=route_id, upstream_id=upstream_id
-                ).dec()
+                ).inc()
+                GATEWAY_UPSTREAM_ERRORS_TOTAL.labels(
+                    route_id=route_id, upstream_id=upstream_id, error_type="timeout"
+                ).inc()
+                last_failure_response = JSONResponse(
+                    status_code=504,
+                    content={"detail": "Upstream request timed out."},
+                )
+                if retryable_failure and (attempt + 1) < max_attempts:
+                    continue
+                duration = time.monotonic() - overall_start
                 GATEWAY_PROXY_REQUESTS_TOTAL.labels(
                     route_id=route_id,
                     upstream_id=upstream_id,
                     method=method,
-                    status_class=_status_class(upstream_resp.status_code),
+                    status_class="5xx",
                 ).inc()
                 GATEWAY_PROXY_REQUEST_DURATION_SECONDS.labels(
                     route_id=route_id, upstream_id=upstream_id, method=method
                 ).observe(duration)
-                logger.info(
-                    "Proxy request completed request_id=%s route_id=%s upstream_id=%s method=%s status=%d duration_ms=%.2f failure_category=%s",
+                logger.warning(
+                    "Proxy timeout request_id=%s route_id=%s upstream_id=%s instance_id=%s method=%s status=504 duration_ms=%.2f failure_category=timeout exc=%s",
                     request_id,
                     route_id,
                     upstream_id,
+                    instance.config.id,
                     method,
-                    upstream_resp.status_code,
                     duration * 1000,
-                    failure_cat,
+                    type(exc).__name__,
                 )
+                return last_failure_response
+            except httpx.RequestError as exc:
+                await instance.circuit_breaker.record_failure(type(exc).__name__)
+                error_cat = "connect_error" if isinstance(exc, httpx.ConnectError) else "request_error"
+                retryable_failure = can_retry and isinstance(exc, httpx.ConnectError)
+                GATEWAY_UPSTREAM_ERRORS_TOTAL.labels(
+                    route_id=route_id, upstream_id=upstream_id, error_type=error_cat
+                ).inc()
+                last_failure_response = JSONResponse(
+                    status_code=502,
+                    content={"detail": "Upstream service unavailable."},
+                )
+                if retryable_failure and (attempt + 1) < max_attempts:
+                    continue
+                duration = time.monotonic() - overall_start
+                GATEWAY_PROXY_REQUESTS_TOTAL.labels(
+                    route_id=route_id,
+                    upstream_id=upstream_id,
+                    method=method,
+                    status_class="5xx",
+                ).inc()
+                GATEWAY_PROXY_REQUEST_DURATION_SECONDS.labels(
+                    route_id=route_id, upstream_id=upstream_id, method=method
+                ).observe(duration)
+                logger.warning(
+                    "Proxy upstream failure request_id=%s route_id=%s upstream_id=%s instance_id=%s method=%s status=502 duration_ms=%.2f failure_category=%s exc=%s",
+                    request_id,
+                    route_id,
+                    upstream_id,
+                    instance.config.id,
+                    method,
+                    duration * 1000,
+                    error_cat,
+                    type(exc).__name__,
+                )
+                return last_failure_response
+            except BaseException:
+                await instance.circuit_breaker.release_probe()
+                raise
+            finally:
+                if not stream_handed_off:
+                    GATEWAY_ACTIVE_PROXY_REQUESTS.labels(
+                        route_id=route_id, upstream_id=upstream_id
+                    ).dec()
 
-        response = StreamingResponse(
-            content=_stream_body(),
-            status_code=upstream_resp.status_code,
+            # Upstream response headers received: update circuit breaker and stream response.
+            if upstream_resp.status_code in {502, 503, 504}:
+                await instance.circuit_breaker.record_failure(
+                    f"status_{upstream_resp.status_code}"
+                )
+            else:
+                await instance.circuit_breaker.record_success()
+
+            GATEWAY_PROXY_INSTANCE_REQUESTS_TOTAL.labels(
+                upstream_id=upstream_id,
+                instance_id=instance.config.id,
+                method=method,
+                status_class=_status_class(upstream_resp.status_code),
+            ).inc()
+
+            decoded_raw = [
+                (
+                    k.decode("latin-1") if isinstance(k, bytes) else k,
+                    v.decode("latin-1") if isinstance(v, bytes) else v,
+                )
+                for k, v in upstream_resp.headers.raw
+            ]
+            resp_headers = filter_upstream_response_headers(decoded_raw)
+
+            async def _stream_body(
+                resp: httpx.Response = upstream_resp,
+                inst: UpstreamInstanceState = instance,
+            ) -> AsyncIterator[bytes]:
+                failure_cat = "none"
+                try:
+                    async for chunk in resp.aiter_raw():
+                        yield chunk
+                except asyncio.CancelledError:
+                    failure_cat = "client_cancelled"
+                    raise
+                except (httpx.StreamClosed, httpx.ReadError, httpx.RemoteProtocolError) as exc:
+                    failure_cat = "stream_error"
+                    GATEWAY_UPSTREAM_ERRORS_TOTAL.labels(
+                        route_id=route_id, upstream_id=upstream_id, error_type="stream_error"
+                    ).inc()
+                    logger.warning(
+                        "Upstream stream interrupted request_id=%s route_id=%s upstream_id=%s instance_id=%s exc=%s",
+                        request_id,
+                        route_id,
+                        upstream_id,
+                        inst.config.id,
+                        type(exc).__name__,
+                    )
+                finally:
+                    await resp.aclose()
+                    duration = time.monotonic() - overall_start
+                    GATEWAY_ACTIVE_PROXY_REQUESTS.labels(
+                        route_id=route_id, upstream_id=upstream_id
+                    ).dec()
+                    GATEWAY_PROXY_REQUESTS_TOTAL.labels(
+                        route_id=route_id,
+                        upstream_id=upstream_id,
+                        method=method,
+                        status_class=_status_class(resp.status_code),
+                    ).inc()
+                    GATEWAY_PROXY_REQUEST_DURATION_SECONDS.labels(
+                        route_id=route_id, upstream_id=upstream_id, method=method
+                    ).observe(duration)
+                    logger.info(
+                        "Proxy request completed request_id=%s route_id=%s upstream_id=%s instance_id=%s method=%s status=%d duration_ms=%.2f failure_category=%s",
+                        request_id,
+                        route_id,
+                        upstream_id,
+                        inst.config.id,
+                        method,
+                        resp.status_code,
+                        duration * 1000,
+                        failure_cat,
+                    )
+
+            response = StreamingResponse(
+                content=_stream_body(),
+                status_code=upstream_resp.status_code,
+            )
+            for k, v in resp_headers:
+                response.headers.append(k, v)
+            return response
+
+        # Exhausted retries because no further healthy instances were available
+        duration = time.monotonic() - overall_start
+        GATEWAY_PROXY_REQUESTS_TOTAL.labels(
+            route_id=route_id,
+            upstream_id=upstream_id,
+            method=method,
+            status_class="5xx",
+        ).inc()
+        GATEWAY_PROXY_REQUEST_DURATION_SECONDS.labels(
+            route_id=route_id, upstream_id=upstream_id, method=method
+        ).observe(duration)
+        return last_failure_response or JSONResponse(
+            status_code=503,
+            content={"detail": "No healthy upstream instances available."},
         )
-        for k, v in resp_headers:
-            response.headers.append(k, v)
-        return response
 
 
 proxy_service = ProxyService()

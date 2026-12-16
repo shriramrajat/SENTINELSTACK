@@ -139,3 +139,61 @@ GATEWAY_ACTIVE_PROXY_REQUESTS = _get_or_create_gauge(
     "Current number of in-flight upstream proxy requests",
     ["route_id", "upstream_id"],
 )
+
+# ---------------------------------------------------------
+# PHASE 3: UPSTREAM RESILIENCE & LOAD BALANCING METRICS
+# ---------------------------------------------------------
+
+GATEWAY_UPSTREAM_INSTANCE_HEALTH = _get_or_create_gauge(
+    "gateway_upstream_instance_health",
+    "Upstream instance health status (1=healthy, 0=unhealthy)",
+    ["upstream_id", "instance_id"],
+)
+
+GATEWAY_LOAD_BALANCER_SELECTIONS_TOTAL = _get_or_create_counter(
+    "gateway_load_balancer_selections_total",
+    "Total load-balancer instance selections",
+    ["upstream_id", "instance_id", "strategy"],
+)
+
+GATEWAY_PROXY_INSTANCE_REQUESTS_TOTAL = _get_or_create_counter(
+    "gateway_proxy_instance_requests_total",
+    "Total proxy requests executed per upstream instance",
+    ["upstream_id", "instance_id", "method", "status_class"],
+)
+
+GATEWAY_PROXY_RETRIES_TOTAL = _get_or_create_counter(
+    "gateway_proxy_retries_total",
+    "Total safe proxy retry attempts",
+    ["route_id", "upstream_id"],
+)
+
+GATEWAY_PROXY_FAILOVERS_TOTAL = _get_or_create_counter(
+    "gateway_proxy_failovers_total",
+    "Total proxy failover events to another upstream instance",
+    ["route_id", "upstream_id"],
+)
+
+GATEWAY_CIRCUIT_BREAKER_STATE = _get_or_create_gauge(
+    "gateway_upstream_circuit_breaker_state",
+    "Per-instance circuit breaker state (0=closed, 1=open, 2=half_open)",
+    ["upstream_id", "instance_id"],
+)
+
+GATEWAY_CIRCUIT_BREAKER_TRANSITIONS_TOTAL = _get_or_create_counter(
+    "gateway_upstream_circuit_breaker_transitions_total",
+    "Per-instance circuit breaker state transitions",
+    ["upstream_id", "instance_id", "to_state"],
+)
+
+GATEWAY_HEALTH_CHECK_TOTAL = _get_or_create_counter(
+    "gateway_upstream_health_checks_total",
+    "Total active upstream health-check probes by outcome",
+    ["upstream_id", "instance_id", "outcome"],
+)
+
+GATEWAY_NO_HEALTHY_UPSTREAM_TOTAL = _get_or_create_counter(
+    "gateway_no_healthy_upstream_total",
+    "Total requests rejected because no healthy upstream instance was available",
+    ["upstream_id"],
+)

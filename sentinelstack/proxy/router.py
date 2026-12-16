@@ -9,6 +9,7 @@ from sentinelstack.proxy.service import (
     get_raw_request_path,
     proxy_service,
 )
+from sentinelstack.proxy.upstream import UpstreamManager
 
 router = APIRouter(tags=["Gateway Proxy"])
 
@@ -27,6 +28,14 @@ def _get_client(request: Request):
         client = create_proxy_client()
         request.app.state.proxy_client = client
     return client
+
+
+def _get_upstream_manager(request: Request, registry: RouteRegistry) -> UpstreamManager:
+    manager = getattr(request.app.state, "upstream_manager", None)
+    if manager is None:
+        manager = UpstreamManager(registry.upstreams.values())
+        request.app.state.upstream_manager = manager
+    return manager
 
 
 @router.api_route(
@@ -70,4 +79,11 @@ async def proxy_catch_all(request: Request, full_path: str = ""):
             )
 
     client = _get_client(request)
-    return await proxy_service.forward(request=request, matched=matched, client=client)
+    manager = _get_upstream_manager(request, registry)
+    pool = manager.get_pool(matched.upstream.id)
+    return await proxy_service.forward(
+        request=request,
+        matched=matched,
+        client=client,
+        pool=pool,
+    )

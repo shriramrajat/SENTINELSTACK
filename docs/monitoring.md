@@ -28,6 +28,15 @@ SentinelStack exposes Prometheus metrics at `GET /metrics` (scraped every 5s in 
 | `gateway_upstream_errors_total` | Counter | `route_id`, `upstream_id`, `error_type` | Upstream proxy failures (`timeout`, `connect_error`, `request_error`, `stream_error`). |
 | `gateway_upstream_timeouts_total` | Counter | `route_id`, `upstream_id` | Upstream proxy timeouts (`504`). |
 | `gateway_active_proxy_requests` | Gauge | `route_id`, `upstream_id` | Current in-flight upstream proxy requests. |
+| `gateway_upstream_instance_health` | Gauge | `upstream_id`, `instance_id` | Upstream instance health (`1` = healthy, `0` = unhealthy). |
+| `gateway_load_balancer_selections_total` | Counter | `upstream_id`, `instance_id`, `strategy` | Load-balancer instance selections. |
+| `gateway_proxy_instance_requests_total` | Counter | `upstream_id`, `instance_id`, `method`, `status_class` | Proxy requests executed per upstream instance. |
+| `gateway_proxy_retries_total` | Counter | `route_id`, `upstream_id` | Safe proxy retry attempts. |
+| `gateway_proxy_failovers_total` | Counter | `route_id`, `upstream_id` | Proxy failover events to another instance. |
+| `gateway_upstream_circuit_breaker_state` | Gauge | `upstream_id`, `instance_id` | Per-instance circuit breaker state (`0` = closed, `1` = open, `2` = half_open). |
+| `gateway_upstream_circuit_breaker_transitions_total` | Counter | `upstream_id`, `instance_id`, `to_state` | Per-instance circuit breaker transitions (`open`, `half_open`, `closed`). |
+| `gateway_upstream_health_checks_total` | Counter | `upstream_id`, `instance_id`, `outcome` | Active health-check probe results (`healthy`, `unhealthy`). |
+| `gateway_no_healthy_upstream_total` | Counter | `upstream_id` | Requests rejected with `503` because no healthy instance was available. |
 
 ## Dashboard Interpretation
 - **Traffic & Error Rate:** Use `rate(http_requests_total[1m])` grouped by `status_code` (`5xx` vs `429` vs `2xx`).

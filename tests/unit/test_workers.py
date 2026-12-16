@@ -174,7 +174,7 @@ class TestLifespanLifecycle:
             async with lifespan(test_app):
                 await asyncio.sleep(0)
                 tasks = list(test_app.state.worker_tasks.values())
-                assert len(tasks) == 2
+                assert len(tasks) == 3
                 assert log_started == 1
                 assert agg_started == 1
                 assert all(not t.done() for t in tasks)
@@ -193,9 +193,81 @@ class TestLifespanLifecycle:
         async with lifespan(test_app):
             # Exit immediately without yielding control to workers.
             tasks = list(test_app.state.worker_tasks.values())
-            assert len(tasks) == 2
+            assert len(tasks) == 3
 
         elapsed = asyncio.get_running_loop().time() - start
         assert elapsed < 0.5
         assert test_app.state.worker_tasks == {}
         assert all(t.done() for t in tasks)
+
+    async def test_lifespan_cleans_up_on_route_registry_startup_failure(self):
+        test_app = FastAPI()
+        with patch("sentinelstack.config.Settings.build_route_registry", side_effect=ValueError("bad routes")):
+            with pytest.raises(ValueError, match="bad routes"):
+                async with lifespan(test_app):
+                    pass
+
+        assert getattr(test_app.state, "worker_tasks", {}) == {}
+        assert getattr(test_app.state, "proxy_client", None) is None
+        pending = [
+            t for t in asyncio.all_tasks()
+            if not t.done() and t.get_name().startswith("sentinelstack-")
+        ]
+        assert pending == []
+
+    async def test_lifespan_cleans_up_on_proxy_client_and_partial_startup_failure(self):
+        test_app = FastAPI()
+        with patch("sentinelstack.gateway.main.create_proxy_client", side_effect=RuntimeError("client init failed")):
+            with pytest.raises(RuntimeError, match="client init failed"):
+                async with lifespan(test_app):
+                    pass
+
+        assert test_app.state.worker_tasks == {}
+        assert getattr(test_app.state, "proxy_client", None) is None
+        pending = [
+            t for t in asyncio.all_tasks()
+            if not t.done() and t.get_name().startswith("sentinelstack-")
+        ]
+        assert pending == []
+
+        # Failure after proxy_client and first two workers are started
+        mock_client = MagicMock()
+        mock_client.aclose = AsyncMock()
+        with patch("sentinelstack.gateway.main.create_proxy_client", return_value=mock_client), \
+             patch("sentinelstack.gateway.main.health_monitor.prepare_start", side_effect=RuntimeError("health fail")):
+            with pytest.raises(RuntimeError, match="health fail"):
+                async with lifespan(test_app):
+                    pass
+
+        mock_client.aclose.assert_awaited_once()
+        assert test_app.state.worker_tasks == {}
+        assert test_app.state.proxy_client is None
+        pending_after = [
+            t for t in asyncio.all_tasks()
+            if not t.done() and t.get_name().startswith("sentinelstack-")
+        ]
+        assert pending_after == []
+
+    async def test_lifespan_cleans_up_workers_and_clients_on_context_exception(self):
+        test_app = FastAPI()
+        mock_client = MagicMock()
+        mock_client.aclose = AsyncMock()
+        tasks = []
+
+        with patch("sentinelstack.gateway.main.create_proxy_client", return_value=mock_client):
+            with pytest.raises(RuntimeError, match="app runtime error"):
+                async with lifespan(test_app):
+                    await asyncio.sleep(0)
+                    tasks = list(test_app.state.worker_tasks.values())
+                    assert len(tasks) == 3
+                    raise RuntimeError("app runtime error")
+
+        assert all(t.done() for t in tasks)
+        mock_client.aclose.assert_awaited_once()
+        assert test_app.state.worker_tasks == {}
+        assert test_app.state.proxy_client is None
+        pending = [
+            t for t in asyncio.all_tasks()
+            if not t.done() and t.get_name().startswith("sentinelstack-")
+        ]
+        assert pending == []

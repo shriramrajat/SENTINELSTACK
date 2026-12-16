@@ -3,11 +3,32 @@ import json
 import re
 from typing import Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urlsplit
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 ALLOWED_HTTP_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
+DEFAULT_RETRY_METHODS = ("GET", "HEAD", "PUT", "DELETE", "OPTIONS")
+ALLOWED_LB_STRATEGIES = frozenset({"round_robin", "weighted_round_robin"})
 _ALLOWED_SCHEMES = frozenset({"http", "https"})
 _PARAM_SEGMENT_RE = re.compile(r"^\{[a-zA-Z_][a-zA-Z0-9_]*\}$")
+
+
+def _validate_upstream_base_url(v: str) -> str:
+    if not isinstance(v, str) or not v.strip():
+        raise ValueError("Upstream base_url must be non-empty.")
+    raw = v.strip()
+    parsed = urlsplit(raw)
+    if parsed.scheme.lower() not in _ALLOWED_SCHEMES:
+        raise ValueError(
+            f"Unsupported upstream URL scheme '{parsed.scheme}'. Only http and https are allowed."
+        )
+    if not parsed.netloc or not parsed.hostname:
+        raise ValueError(f"Upstream base_url '{raw}' must include a valid host.")
+    if parsed.username or parsed.password:
+        raise ValueError("Upstream base_url must not embed credentials.")
+    if parsed.query or parsed.fragment:
+        raise ValueError("Upstream base_url must not include query parameters or fragments.")
+    normalized_path = parsed.path.rstrip("/")
+    return f"{parsed.scheme.lower()}://{parsed.netloc}{normalized_path}"
 
 
 def _normalize_path_prefix(path: str) -> str:
@@ -26,11 +47,96 @@ def _normalize_path_prefix(path: str) -> str:
     return "/" + "/".join(segments)
 
 
-class UpstreamConfig(BaseModel):
+class UpstreamInstanceConfig(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     id: str
     base_url: str
+    weight: int = 1
+    enabled: bool = True
+
+    @field_validator("id")
+    @classmethod
+    def validate_id(cls, v: str) -> str:
+        cleaned = v.strip() if isinstance(v, str) else ""
+        if not cleaned:
+            raise ValueError("Upstream instance id must be non-empty.")
+        return cleaned
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_base_url(cls, v: str) -> str:
+        return _validate_upstream_base_url(v)
+
+    @field_validator("weight")
+    @classmethod
+    def validate_weight(cls, v: int) -> int:
+        if v < 1 or v > 1000:
+            raise ValueError("Upstream instance weight must be between 1 and 1000.")
+        return int(v)
+
+
+class HealthCheckConfig(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    enabled: bool = True
+    path: str = "/health"
+    interval_seconds: float = 10.0
+    timeout_seconds: float = 2.0
+    unhealthy_threshold: int = 3
+    healthy_threshold: int = 2
+
+    @field_validator("path")
+    @classmethod
+    def validate_path(cls, v: str) -> str:
+        return _normalize_path_prefix(v)
+
+    @field_validator("interval_seconds", "timeout_seconds")
+    @classmethod
+    def validate_positive_floats(cls, v: float) -> float:
+        if v <= 0:
+            raise ValueError("Health-check interval_seconds and timeout_seconds must be > 0.")
+        return float(v)
+
+    @field_validator("unhealthy_threshold", "healthy_threshold")
+    @classmethod
+    def validate_thresholds(cls, v: int) -> int:
+        if v < 1:
+            raise ValueError("Health-check thresholds must be >= 1.")
+        return int(v)
+
+
+class CircuitBreakerConfig(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    failure_threshold: int = 5
+    recovery_timeout_seconds: float = 30.0
+    half_open_max_probes: int = 1
+
+    @field_validator("failure_threshold", "half_open_max_probes")
+    @classmethod
+    def validate_positive_ints(cls, v: int) -> int:
+        if v < 1:
+            raise ValueError("Circuit-breaker failure_threshold and half_open_max_probes must be >= 1.")
+        return int(v)
+
+    @field_validator("recovery_timeout_seconds")
+    @classmethod
+    def validate_recovery_timeout(cls, v: float) -> float:
+        if v <= 0:
+            raise ValueError("Circuit-breaker recovery_timeout_seconds must be > 0.")
+        return float(v)
+
+
+class UpstreamConfig(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    base_url: Optional[str] = None
+    instances: Tuple[UpstreamInstanceConfig, ...] = ()
+    load_balancing: str = "round_robin"
+    health_check: Optional[HealthCheckConfig] = None
+    circuit_breaker: CircuitBreakerConfig = CircuitBreakerConfig()
     timeout_seconds: Optional[float] = None
     preserve_host: bool = False
     forward_auth_headers: bool = True
@@ -45,23 +151,20 @@ class UpstreamConfig(BaseModel):
 
     @field_validator("base_url")
     @classmethod
-    def validate_base_url(cls, v: str) -> str:
-        if not isinstance(v, str) or not v.strip():
-            raise ValueError("Upstream base_url must be non-empty.")
-        raw = v.strip()
-        parsed = urlsplit(raw)
-        if parsed.scheme.lower() not in _ALLOWED_SCHEMES:
+    def validate_base_url(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        return _validate_upstream_base_url(v)
+
+    @field_validator("load_balancing")
+    @classmethod
+    def validate_load_balancing(cls, v: str) -> str:
+        cleaned = v.strip().lower() if isinstance(v, str) else ""
+        if cleaned not in ALLOWED_LB_STRATEGIES:
             raise ValueError(
-                f"Unsupported upstream URL scheme '{parsed.scheme}'. Only http and https are allowed."
+                f"Invalid load_balancing '{v}'. Must be one of: {', '.join(sorted(ALLOWED_LB_STRATEGIES))}."
             )
-        if not parsed.netloc or not parsed.hostname:
-            raise ValueError(f"Upstream base_url '{raw}' must include a valid host.")
-        if parsed.username or parsed.password:
-            raise ValueError("Upstream base_url must not embed credentials.")
-        if parsed.query or parsed.fragment:
-            raise ValueError("Upstream base_url must not include query parameters or fragments.")
-        normalized_path = parsed.path.rstrip("/")
-        return f"{parsed.scheme.lower()}://{parsed.netloc}{normalized_path}"
+        return cleaned
 
     @field_validator("timeout_seconds")
     @classmethod
@@ -69,6 +172,30 @@ class UpstreamConfig(BaseModel):
         if v is not None and v <= 0:
             raise ValueError("Upstream timeout_seconds must be > 0.")
         return v
+
+    @model_validator(mode="after")
+    def validate_instances_or_base_url(self) -> "UpstreamConfig":
+        if self.base_url is not None and self.instances:
+            raise ValueError(
+                f"Upstream '{self.id}' cannot specify both 'base_url' and 'instances'."
+            )
+        if self.base_url is None and not self.instances:
+            raise ValueError(
+                f"Upstream '{self.id}' must specify either 'base_url' or at least one instance."
+            )
+        if self.base_url is not None:
+            default_inst = UpstreamInstanceConfig(id=f"{self.id}-default", base_url=self.base_url)
+            object.__setattr__(self, "instances", (default_inst,))
+            return self
+
+        seen_ids: set[str] = set()
+        for inst in self.instances:
+            if inst.id in seen_ids:
+                raise ValueError(
+                    f"Duplicate instance id '{inst.id}' in upstream '{self.id}'."
+                )
+            seen_ids.add(inst.id)
+        return self
 
 
 class RouteConfig(BaseModel):
@@ -82,6 +209,9 @@ class RouteConfig(BaseModel):
     timeout_seconds: Optional[float] = None
     enabled: bool = True
     require_auth: bool = False
+    max_retries: int = 0
+    retry_methods: Tuple[str, ...] = DEFAULT_RETRY_METHODS
+    retry_on_timeout: bool = False
 
     @field_validator("id", "upstream_id")
     @classmethod
@@ -105,7 +235,7 @@ class RouteConfig(BaseModel):
             return None
         return _normalize_path_prefix(v)
 
-    @field_validator("methods", mode="before")
+    @field_validator("methods", "retry_methods", mode="before")
     @classmethod
     def validate_methods(cls, v: Iterable[str]) -> Tuple[str, ...]:
         if isinstance(v, str):
@@ -119,6 +249,13 @@ class RouteConfig(BaseModel):
             raise ValueError(f"Unsupported HTTP methods: {', '.join(invalid)}")
         # Deduplicate while preserving deterministic order
         return tuple(dict.fromkeys(items))
+
+    @field_validator("max_retries")
+    @classmethod
+    def validate_max_retries(cls, v: int) -> int:
+        if v < 0 or v > 10:
+            raise ValueError("Route max_retries must be between 0 and 10.")
+        return int(v)
 
     @field_validator("timeout_seconds")
     @classmethod

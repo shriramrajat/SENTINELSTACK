@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import asynccontextmanager, suppress
 import logging
+from typing import Optional
 from fastapi import FastAPI, Response
 from fastapi.staticfiles import StaticFiles
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
@@ -15,8 +16,10 @@ from sentinelstack.gateway.context import get_context
 from sentinelstack.gateway.middleware import RequestContextMiddleware
 from sentinelstack.logging.service import log_service
 from sentinelstack.monitoring.logging import SensitiveDataFilter
+from sentinelstack.proxy.health import health_monitor
 from sentinelstack.proxy.router import router as proxy_router
 from sentinelstack.proxy.service import create_proxy_client
+from sentinelstack.proxy.upstream import UpstreamManager
 from sentinelstack.stats.router import router as stats_router
 
 logger = logging.getLogger(__name__)
@@ -46,33 +49,61 @@ async def _stop_worker_task(task: asyncio.Task, name: str, timeout: float) -> No
 async def lifespan(app: FastAPI):
     logger.info("Starting %s (env=%s)", settings.APP_NAME, settings.ENV)
 
-    existing_tasks = getattr(app.state, "worker_tasks", None) or {}
-    task_log = existing_tasks.get("log")
-    if task_log is None or task_log.done():
-        log_service.prepare_start()
-        task_log = asyncio.create_task(log_service.worker(), name="sentinelstack-log-worker")
-
-    task_agg = existing_tasks.get("aggregation")
-    if task_agg is None or task_agg.done():
-        aggregation_service.prepare_start()
-        task_agg = asyncio.create_task(
-            aggregation_service.worker(), name="sentinelstack-aggregation-worker"
-        )
-
-    app.state.worker_tasks = {"log": task_log, "aggregation": task_agg}
-    app.state.route_registry = settings.build_route_registry()
-    proxy_client = create_proxy_client()
-    app.state.proxy_client = proxy_client
+    task_log: Optional[asyncio.Task] = None
+    task_agg: Optional[asyncio.Task] = None
+    task_health: Optional[asyncio.Task] = None
 
     try:
+        route_registry = settings.build_route_registry()
+        upstream_manager = UpstreamManager(route_registry.upstreams.values())
+        app.state.route_registry = route_registry
+        app.state.upstream_manager = upstream_manager
+        app.state.proxy_client = create_proxy_client()
+
+        health_monitor.set_manager(upstream_manager)
+
+        existing_tasks = getattr(app.state, "worker_tasks", None) or {}
+        task_log = existing_tasks.get("log")
+        if task_log is None or task_log.done():
+            log_service.prepare_start()
+            task_log = asyncio.create_task(log_service.worker(), name="sentinelstack-log-worker")
+
+        task_agg = existing_tasks.get("aggregation")
+        if task_agg is None or task_agg.done():
+            aggregation_service.prepare_start()
+            task_agg = asyncio.create_task(
+                aggregation_service.worker(), name="sentinelstack-aggregation-worker"
+            )
+
+        task_health = existing_tasks.get("health")
+        if task_health is None or task_health.done():
+            health_monitor.prepare_start()
+            task_health = asyncio.create_task(
+                health_monitor.worker(), name="sentinelstack-upstream-health-monitor"
+            )
+
+        app.state.worker_tasks = {
+            "log": task_log,
+            "aggregation": task_agg,
+            "health": task_health,
+        }
+
         yield
     finally:
         logger.info("Shutting down %s", settings.APP_NAME)
-        log_service.request_stop()
-        aggregation_service.request_stop()
+        if task_log is not None:
+            log_service.request_stop()
+        if task_agg is not None:
+            aggregation_service.request_stop()
+        if task_health is not None:
+            health_monitor.request_stop()
 
-        await _stop_worker_task(task_log, "Log", WORKER_SHUTDOWN_TIMEOUT_SECONDS)
-        await _stop_worker_task(task_agg, "Aggregation", WORKER_SHUTDOWN_TIMEOUT_SECONDS)
+        if task_log is not None:
+            await _stop_worker_task(task_log, "Log", WORKER_SHUTDOWN_TIMEOUT_SECONDS)
+        if task_agg is not None:
+            await _stop_worker_task(task_agg, "Aggregation", WORKER_SHUTDOWN_TIMEOUT_SECONDS)
+        if task_health is not None:
+            await _stop_worker_task(task_health, "HealthMonitor", WORKER_SHUTDOWN_TIMEOUT_SECONDS)
         app.state.worker_tasks = {}
 
         if getattr(app.state, "proxy_client", None) is not None:
