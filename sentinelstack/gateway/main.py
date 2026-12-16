@@ -9,6 +9,7 @@ from sentinelstack.admin.router import router as admin_router
 from sentinelstack.aggregation.service import aggregation_service
 from sentinelstack.ai.router import router as ai_router
 from sentinelstack.auth.router import router as auth_router
+from sentinelstack.cache import close_redis_client
 from sentinelstack.config import settings
 from sentinelstack.gateway.context import get_context
 from sentinelstack.gateway.middleware import RequestContextMiddleware
@@ -81,6 +82,11 @@ async def lifespan(app: FastAPI):
                 logger.exception("Error closing proxy HTTP client during shutdown.")
             finally:
                 app.state.proxy_client = None
+
+        try:
+            await close_redis_client()
+        except Exception:
+            logger.exception("Error closing Redis client during shutdown.")
 
 
 app = FastAPI(

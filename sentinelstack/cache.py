@@ -15,3 +15,8 @@ async def get_client():
     return redis_client
 
 
+async def close_redis_client() -> None:
+    """Close the shared Redis client and disconnect pooled connections on the active loop."""
+    await redis_client.aclose()
+
+
