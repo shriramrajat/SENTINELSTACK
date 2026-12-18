@@ -4,6 +4,7 @@
 .env.*
 !.env.example
 !.env.prod.example
+!.env.template
 .envrc
 *.pem
 *.key
@@ -14,11 +15,32 @@
 venv/
 .venv/
 __pycache__/
-*.pyc
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 
-# Data & Logs
+# Next.js / Node.js
+node_modules/
+.next/
+out/
+dist/
+build/
+*.tsbuildinfo
+.turbo/
+.vercel/
+coverage/
+next-env.d.ts
+
+# Data, Logs & Local Artifacts
 postgres_data/
 *.log
+*.sqlite
+*.db
+.DS_Store
+Thumbs.db
 
 # IDEs
 .idea/

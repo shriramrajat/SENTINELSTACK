@@ -7,6 +7,7 @@ from fastapi.staticfiles import StaticFiles
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from sentinelstack.admin.router import router as admin_router
+from sentinelstack.admin.gateway_router import router as admin_gateway_router
 from sentinelstack.aggregation.service import aggregation_service
 from sentinelstack.ai.router import router as ai_router
 from sentinelstack.auth.router import router as auth_router
@@ -131,6 +132,7 @@ app.include_router(auth_router)
 app.include_router(stats_router)
 app.include_router(ai_router)
 app.include_router(admin_router)
+app.include_router(admin_gateway_router)
 
 # Mount static files for dashboard (ensure directory exists)
 app.mount("/dashboard", StaticFiles(directory="sentinelstack/static", html=True), name="static")
