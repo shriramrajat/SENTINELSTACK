@@ -1,9 +1,12 @@
 """Minimal, independently deployable FastAPI upstream for live proxy validation."""
 import asyncio
+import hmac
 import os
 from typing import Any, Dict
-from fastapi import FastAPI, Path, Query, Request
+from fastapi import FastAPI, HTTPException, Path, Query, Request, status
 from fastapi.responses import JSONResponse
+
+MAX_ECHO_BODY_BYTES = 1_048_576  # 1 MiB
 
 _REDACTED_HEADERS = frozenset({
     "authorization",
@@ -29,6 +32,18 @@ def _sanitize_headers(raw_headers: Any) -> Dict[str, str]:
     return safe
 
 
+def _verify_upstream_secret(request: Request) -> None:
+    expected = os.getenv("UPSTREAM_SHARED_SECRET", "").strip()
+    if not expected:
+        return
+    provided = request.headers.get("X-Upstream-Secret", "")
+    if not provided or not hmac.compare_digest(provided, expected):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing or invalid upstream secret.",
+        )
+
+
 def create_test_upstream_app() -> FastAPI:
     upstream_app = FastAPI(
         title="SentinelStack Test Upstream",
@@ -42,7 +57,8 @@ def create_test_upstream_app() -> FastAPI:
         return {"status": "healthy", "instance_id": get_instance_id()}
 
     @upstream_app.get("/identity")
-    async def identity() -> Dict[str, str]:
+    async def identity(request: Request) -> Dict[str, str]:
+        _verify_upstream_secret(request)
         return {
             "service": "sentinelstack-test-upstream",
             "instance_id": get_instance_id(),
@@ -50,9 +66,19 @@ def create_test_upstream_app() -> FastAPI:
 
     @upstream_app.api_route("/echo", methods=["GET", "POST"])
     async def echo(request: Request) -> Dict[str, Any]:
+        _verify_upstream_secret(request)
         payload: Any = None
         if request.method == "POST":
+            raw_cl = request.headers.get("content-length")
+            if raw_cl is not None:
+                try:
+                    if int(raw_cl) > MAX_ECHO_BODY_BYTES:
+                        raise HTTPException(status_code=413, detail="Payload too large.")
+                except ValueError:
+                    raise HTTPException(status_code=400, detail="Invalid Content-Length.")
             raw_body = await request.body()
+            if len(raw_body) > MAX_ECHO_BODY_BYTES:
+                raise HTTPException(status_code=413, detail="Payload too large.")
             if raw_body:
                 try:
                     payload = await request.json()
@@ -70,8 +96,10 @@ def create_test_upstream_app() -> FastAPI:
 
     @upstream_app.get("/slow")
     async def slow(
+        request: Request,
         delay_ms: int = Query(1000, ge=0, le=30000),
     ) -> Dict[str, Any]:
+        _verify_upstream_secret(request)
         await asyncio.sleep(delay_ms / 1000.0)
         return {
             "status": "ok",
@@ -81,8 +109,10 @@ def create_test_upstream_app() -> FastAPI:
 
     @upstream_app.get("/status/{code}")
     async def status_code(
+        request: Request,
         code: int = Path(..., ge=100, le=599),
     ) -> JSONResponse:
+        _verify_upstream_secret(request)
         return JSONResponse(
             status_code=code,
             content={

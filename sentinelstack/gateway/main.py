@@ -1,8 +1,10 @@
 import asyncio
 from contextlib import asynccontextmanager, suppress
+import hmac
 import logging
 from typing import Optional
-from fastapi import FastAPI, Response
+from fastapi import FastAPI, HTTPException, Request, Response, status
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
@@ -126,6 +128,15 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+if settings.cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(settings.cors_origins),
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type"],
+    )
+
 app.add_middleware(RequestContextMiddleware)
 
 app.include_router(auth_router)
@@ -153,11 +164,21 @@ async def health_check():
 
 
 @app.get("/metrics")
-async def metrics():
+async def metrics(request: Request):
     """
     Exposes Prometheus metrics.
-    Scraped by Prometheus server every 15s.
+    When METRICS_AUTH_TOKEN is configured, requires `Authorization: Bearer <token>`.
     """
+    expected = (settings.METRICS_AUTH_TOKEN or "").strip()
+    if expected:
+        auth = request.headers.get("Authorization", "")
+        token = auth[7:].strip() if auth.startswith("Bearer ") else ""
+        if not token or not hmac.compare_digest(token, expected):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized metrics access.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
     return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 

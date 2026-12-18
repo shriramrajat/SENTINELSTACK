@@ -37,8 +37,8 @@ class AuthService:
         result = await self.db.execute(query)
         user = result.scalar_one_or_none()
         
-        # Verify credentials
-        if not user or not verify_password(password, user.hashed_password):
+        # Verify credentials and account active state
+        if not user or not user.is_active or not verify_password(password, user.hashed_password):
             return None
             
         return user

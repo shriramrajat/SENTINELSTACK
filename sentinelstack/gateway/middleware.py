@@ -201,6 +201,9 @@ class RequestContextMiddleware:
                     status_code = message["status"]
                     headers = MutableHeaders(scope=message)
                     headers["X-Request-ID"] = request_id
+                    headers.setdefault("X-Content-Type-Options", "nosniff")
+                    headers.setdefault("X-Frame-Options", "DENY")
+                    headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
                     if used_fallback_limiter:
                         headers["X-RateLimit-Fallback"] = "True"
                 await send(message)

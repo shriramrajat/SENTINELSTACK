@@ -9,13 +9,16 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
     Check if the plain password matches the hashed password.
     Direct bcrypt usage avoids passlib's overhead and bugs.
     """
-    if not hashed_password:
+    if not hashed_password or not plain_password:
         return False
-    # bcrypt.checkpw requires bytes
-    return bcrypt.checkpw(
-        plain_password.encode('utf-8'), 
-        hashed_password.encode('utf-8')
-    )
+    try:
+        # bcrypt.checkpw requires bytes and rejects >72 byte inputs on newer bcrypt versions
+        return bcrypt.checkpw(
+            plain_password.encode('utf-8'),
+            hashed_password.encode('utf-8'),
+        )
+    except ValueError:
+        return False
 
 def get_password_hash(password: str) -> str:
     """

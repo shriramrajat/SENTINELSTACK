@@ -38,6 +38,18 @@ def _get_upstream_manager(request: Request, registry: RouteRegistry) -> Upstream
     return manager
 
 
+def _has_path_traversal(raw_path: str) -> bool:
+    if "\\" in raw_path:
+        return True
+    lower = raw_path.lower()
+    if "%2e" in lower or "%5c" in lower:
+        return True
+    for seg in raw_path.split("/"):
+        if seg in {".", ".."}:
+            return True
+    return False
+
+
 @router.api_route(
     "/{full_path:path}",
     methods=sorted(ALLOWED_HTTP_METHODS),
@@ -46,6 +58,11 @@ def _get_upstream_manager(request: Request, registry: RouteRegistry) -> Upstream
 async def proxy_catch_all(request: Request, full_path: str = ""):
     registry = _get_registry(request)
     raw_path = get_raw_request_path(request)
+    if _has_path_traversal(raw_path):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid request path.",
+        )
     matched, allowed_methods = registry.resolve(raw_path, request.method)
 
     if matched is None:

@@ -81,9 +81,13 @@ def resolve_timeout(matched: MatchedRoute) -> httpx.Timeout:
     )
 
 
-async def _iter_request_body(request: Request) -> AsyncIterator[bytes]:
+async def _iter_request_body(request: Request, max_bytes: int) -> AsyncIterator[bytes]:
+    total = 0
     async for chunk in request.stream():
         if chunk:
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError("Request body exceeds maximum allowed size.")
             yield chunk
 
 
@@ -145,6 +149,22 @@ class ProxyService:
 
         active_pool = pool or UpstreamPool(matched.upstream)
         has_body = _has_request_body(request)
+        max_body_bytes = settings.PROXY_MAX_REQUEST_BODY_BYTES
+        if has_body:
+            raw_cl_check = request.headers.get("content-length")
+            if raw_cl_check is not None:
+                try:
+                    if int(raw_cl_check) > max_body_bytes:
+                        return JSONResponse(
+                            status_code=413,
+                            content={"detail": "Request payload too large."},
+                        )
+                except ValueError:
+                    return JSONResponse(
+                        status_code=400,
+                        content={"detail": "Invalid Content-Length header."},
+                    )
+
         is_chunked = "transfer-encoding" in request.headers
         method_retryable = method in matched.route.retry_methods and matched.route.max_retries > 0
 
@@ -228,7 +248,7 @@ class ProxyService:
             if buffered_body is not None:
                 body_content = buffered_body
             elif has_body:
-                body_content = _iter_request_body(request)
+                body_content = _iter_request_body(request, max_body_bytes)
 
             upstream_req = client.build_request(
                 method=method,
@@ -318,6 +338,15 @@ class ProxyService:
                     type(exc).__name__,
                 )
                 return last_failure_response
+            except ValueError as exc:
+                if "maximum allowed size" in str(exc):
+                    await instance.circuit_breaker.release_probe()
+                    return JSONResponse(
+                        status_code=413,
+                        content={"detail": "Request payload too large."},
+                    )
+                await instance.circuit_breaker.release_probe()
+                raise
             except ClientDisconnect:
                 await instance.circuit_breaker.release_probe()
                 duration = time.monotonic() - overall_start

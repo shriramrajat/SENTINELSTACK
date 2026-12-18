@@ -74,6 +74,11 @@ class Settings(BaseSettings):
     PROXY_MAX_CONNECTIONS: int = 100
     PROXY_MAX_KEEPALIVE_CONNECTIONS: int = 20
     PROXY_KEEPALIVE_EXPIRY_SECONDS: float = 30.0
+    PROXY_MAX_REQUEST_BODY_BYTES: int = 10_485_760  # 10 MiB
+
+    # CORS & Metrics Access Control
+    CORS_ALLOWED_ORIGINS: str = ""
+    METRICS_AUTH_TOKEN: Optional[str] = None
 
     def __init__(self, **values: Any):
         # Never silently load local .env files when running in production.
@@ -162,11 +167,33 @@ class Settings(BaseSettings):
             raise ValueError("Proxy timeout and keepalive settings must be > 0.")
         return float(v)
 
-    @field_validator("PROXY_MAX_CONNECTIONS", "PROXY_MAX_KEEPALIVE_CONNECTIONS")
+    @property
+    def cors_origins(self) -> Tuple[str, ...]:
+        if not self.CORS_ALLOWED_ORIGINS.strip():
+            return ()
+        return tuple(o.strip() for o in self.CORS_ALLOWED_ORIGINS.split(",") if o.strip())
+
+    @field_validator("CORS_ALLOWED_ORIGINS")
+    @classmethod
+    def validate_cors_origins(cls, v: str) -> str:
+        if not isinstance(v, str):
+            raise ValueError("CORS_ALLOWED_ORIGINS must be a comma-separated string.")
+        stripped = v.strip()
+        if not stripped:
+            return ""
+        for item in stripped.split(","):
+            origin = item.strip()
+            if origin == "*":
+                raise ValueError("Wildcard '*' is not permitted in CORS_ALLOWED_ORIGINS.")
+            if not (origin.startswith("http://") or origin.startswith("https://")):
+                raise ValueError(f"Invalid CORS origin '{origin}': must start with http:// or https://.")
+        return stripped
+
+    @field_validator("PROXY_MAX_CONNECTIONS", "PROXY_MAX_KEEPALIVE_CONNECTIONS", "PROXY_MAX_REQUEST_BODY_BYTES")
     @classmethod
     def validate_positive_proxy_ints(cls, v: int) -> int:
         if v <= 0:
-            raise ValueError("Proxy connection pool limits must be > 0.")
+            raise ValueError("Proxy connection pool and body size limits must be > 0.")
         return int(v)
 
     def build_route_registry(self):
