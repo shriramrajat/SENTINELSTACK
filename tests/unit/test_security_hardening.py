@@ -158,3 +158,27 @@ class TestSyncSecurityConfig:
             Settings(ENV="test", CORS_ALLOWED_ORIGINS="example.com")
         s = Settings(ENV="test", CORS_ALLOWED_ORIGINS="https://app.example.com, http://localhost:3000")
         assert s.cors_origins == ("https://app.example.com", "http://localhost:3000")
+
+    def test_user_create_password_utf8_byte_length_validation(self):
+        # Valid ASCII password (>= 8 chars, <= 72 bytes)
+        valid_ascii = UserCreate(email="a@example.com", password="valid-password-123")
+        assert valid_ascii.password == "valid-password-123"
+
+        # Valid multibyte UTF-8 password within 72 bytes (36 * 2 = 72 bytes)
+        multibyte_ok = "é" * 36
+        assert len(multibyte_ok) == 36
+        assert len(multibyte_ok.encode("utf-8")) == 72
+        valid_utf8 = UserCreate(email="a@example.com", password=multibyte_ok)
+        hashed = get_password_hash(valid_utf8.password)
+        assert verify_password(multibyte_ok, hashed) is True
+
+        # Exceeds 72 UTF-8 bytes despite being <= 72 characters (19 * 4 = 76 bytes)
+        multibyte_too_long = "😀" * 19
+        assert len(multibyte_too_long) == 19
+        assert len(multibyte_too_long.encode("utf-8")) == 76
+        with pytest.raises(ValidationError, match="72 UTF-8 bytes"):
+            UserCreate(email="a@example.com", password=multibyte_too_long)
+
+        # Minimum-length rejection preserved
+        with pytest.raises(ValidationError):
+            UserCreate(email="a@example.com", password="short")

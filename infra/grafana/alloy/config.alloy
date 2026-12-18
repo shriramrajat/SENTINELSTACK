@@ -1,0 +1,36 @@
+// Grafana Alloy configuration for scraping SentinelStack /metrics
+// and pushing to Grafana Cloud via Prometheus remote_write.
+// All credentials are read from environment variables (never hardcoded).
+
+prometheus.scrape "sentinelstack_gateway" {
+  targets = [
+    {
+      "__address__" = coalesce(sys.env("SENTINELSTACK_METRICS_TARGET"), "sentinelstack-gateway.onrender.com"),
+      "job"         = "sentinelstack-gateway",
+    },
+  ]
+
+  scheme          = coalesce(sys.env("SENTINELSTACK_METRICS_SCHEME"), "https")
+  metrics_path    = "/metrics"
+  scrape_interval = "60s"
+  scrape_timeout  = "15s"
+
+  // Matches Phase 9 METRICS_AUTH_TOKEN protection on GET /metrics
+  authorization {
+    type        = "Bearer"
+    credentials = sys.env("METRICS_AUTH_TOKEN")
+  }
+
+  forward_to = [prometheus.remote_write.grafana_cloud.receiver]
+}
+
+prometheus.remote_write "grafana_cloud" {
+  endpoint {
+    url = sys.env("GRAFANA_CLOUD_PROMETHEUS_PUSH_URL")
+
+    basic_auth {
+      username = sys.env("GRAFANA_CLOUD_PROMETHEUS_USER")
+      password = sys.env("GRAFANA_CLOUD_API_TOKEN")
+    }
+  }
+}

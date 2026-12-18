@@ -1,0 +1,78 @@
+# Grafana Cloud / Prometheus-compatible Alert Rules for SentinelStack
+# All rules use bounded-cardinality metrics from sentinelstack/monitoring/metrics.py
+# and 5m evaluation windows to avoid noise during Render Free cold starts.
+
+groups:
+  - name: sentinelstack-gateway-alerts
+    interval: 1m
+    rules:
+      - alert: SentinelStackHigh5xxErrorRate
+        expr: |
+          (
+            sum(rate(http_requests_total{status_code=~"5.."}[5m]))
+            /
+            clamp_min(sum(rate(http_requests_total[5m])), 1e-9)
+          ) * 100 > 5
+          and
+          sum(rate(http_requests_total[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+          service: sentinelstack-gateway
+        annotations:
+          summary: "SentinelStack 5xx error rate exceeded 5%"
+          description: "Gateway 5xx error rate is above 5% over the last 5 minutes with active traffic."
+
+      - alert: SentinelStackHighP95Latency
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum(rate(http_request_duration_seconds_bucket[5m])) by (le)
+          ) > 2.0
+        for: 5m
+        labels:
+          severity: warning
+          service: sentinelstack-gateway
+        annotations:
+          summary: "SentinelStack p95 request latency above 2.0s"
+          description: "95th percentile gateway latency has remained above 2.0 seconds for 5 minutes."
+
+      - alert: SentinelStackUpstreamInstanceUnhealthy
+        expr: gateway_upstream_instance_health == 0
+        for: 5m
+        labels:
+          severity: warning
+          service: sentinelstack-gateway
+        annotations:
+          summary: "Upstream instance {{ $labels.instance_id }} is unhealthy"
+          description: "Upstream instance {{ $labels.instance_id }} in pool {{ $labels.upstream_id }} has reported unhealthy for 5 minutes."
+
+      - alert: SentinelStackUpstreamCircuitBreakerOpen
+        expr: gateway_upstream_circuit_breaker_state == 1
+        for: 5m
+        labels:
+          severity: critical
+          service: sentinelstack-gateway
+        annotations:
+          summary: "Circuit breaker OPEN for {{ $labels.instance_id }}"
+          description: "Upstream circuit breaker for {{ $labels.upstream_id }}/{{ $labels.instance_id }} has been OPEN for 5 minutes."
+
+      - alert: SentinelStackRedisCircuitBreakerOpen
+        expr: redis_circuit_breaker_state == 1
+        for: 5m
+        labels:
+          severity: warning
+          service: sentinelstack-gateway
+        annotations:
+          summary: "Redis rate-limiter circuit breaker is OPEN"
+          description: "Gateway Redis circuit breaker has remained OPEN for 5 minutes; rate limiting is running in configured failure mode."
+
+      - alert: SentinelStackLogQueueSaturationOrFlushFailure
+        expr: log_queue_size > 8000 or increase(log_flush_failures_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+          service: sentinelstack-gateway
+        annotations:
+          summary: "RequestLog queue saturation or DB flush failures detected"
+          description: "Log queue exceeded 80% of 10,000 capacity or PostgreSQL batch log flushes failed."

@@ -1,0 +1,226 @@
+{
+  "__inputs": [
+    {
+      "name": "DS_PROMETHEUS",
+      "label": "Prometheus",
+      "description": "Grafana Cloud Prometheus data source",
+      "type": "datasource",
+      "pluginId": "prometheus",
+      "pluginName": "Prometheus"
+    }
+  ],
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": { "type": "grafana", "uid": "-- Grafana --" },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "SentinelStack API Gateway production observability (Phases 1-10): gateway RED metrics, latency percentiles, upstream resilience, circuit breakers, Redis rate limiting, and background workers.",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    { "collapsed": false, "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 }, "id": 100, "title": "A. Gateway Overview", "type": "row" },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "short", "color": { "mode": "thresholds" }, "thresholds": { "mode": "absolute", "steps": [{ "color": "blue", "value": null }] } }, "overrides": [] },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 1 },
+      "id": 1,
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "none" },
+      "targets": [{ "expr": "sum(http_requests_total)", "legendFormat": "Total Requests", "refId": "A" }],
+      "title": "Total Gateway Requests",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "reqps", "color": { "mode": "thresholds" }, "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] } }, "overrides": [] },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 1 },
+      "id": 2,
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area" },
+      "targets": [{ "expr": "sum(rate(http_requests_total[5m]))", "legendFormat": "RPS", "refId": "A" }],
+      "title": "Requests Per Second (5m)",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "percent", "color": { "mode": "thresholds" }, "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "yellow", "value": 1 }, { "color": "red", "value": 5 }] } }, "overrides": [] },
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 1 },
+      "id": 3,
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "area" },
+      "targets": [{ "expr": "(sum(rate(http_requests_total{status_code=~\"5..\"}[5m])) / clamp_min(sum(rate(http_requests_total[5m])), 1e-9)) * 100", "legendFormat": "5xx Rate %", "refId": "A" }],
+      "title": "5xx Error Rate (%)",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "short", "color": { "mode": "thresholds" }, "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] } }, "overrides": [] },
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 1 },
+      "id": 4,
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "colorMode": "value", "graphMode": "none" },
+      "targets": [{ "expr": "sum(gateway_active_proxy_requests)", "legendFormat": "Active Proxy Requests", "refId": "A" }],
+      "title": "Active In-Flight Proxy Requests",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "reqps", "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 15 } }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 24, "x": 0, "y": 5 },
+      "id": 5,
+      "options": { "legend": { "displayMode": "table", "placement": "right", "showLegend": true }, "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "expr": "sum(rate(http_requests_total{status_code=~\"2..\"}[5m]))", "legendFormat": "2xx Success", "refId": "A" },
+        { "expr": "sum(rate(http_requests_total{status_code=~\"4..\"}[5m]))", "legendFormat": "4xx Client/Auth", "refId": "B" },
+        { "expr": "sum(rate(http_requests_total{status_code=~\"5..\"}[5m]))", "legendFormat": "5xx Server/Upstream", "refId": "C" }
+      ],
+      "title": "Gateway Request Rate by Status Class",
+      "type": "timeseries"
+    },
+
+    { "collapsed": false, "gridPos": { "h": 1, "w": 24, "x": 0, "y": 12 }, "id": 101, "title": "B. Latency Monitoring", "type": "row" },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "s", "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 10 } }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 13 },
+      "id": 6,
+      "targets": [
+        { "expr": "histogram_quantile(0.50, sum(rate(http_request_duration_seconds_bucket[5m])) by (le))", "legendFormat": "p50", "refId": "A" },
+        { "expr": "histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket[5m])) by (le))", "legendFormat": "p95", "refId": "B" },
+        { "expr": "histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket[5m])) by (le))", "legendFormat": "p99", "refId": "C" }
+      ],
+      "title": "Gateway Request Latency Percentiles (p50 / p95 / p99)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "s", "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 10 } }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 13 },
+      "id": 7,
+      "targets": [
+        { "expr": "histogram_quantile(0.95, sum(rate(gateway_proxy_request_duration_seconds_bucket[5m])) by (le, route_id))", "legendFormat": "p95 {{route_id}}", "refId": "A" }
+      ],
+      "title": "Upstream Proxy p95 Latency by Route",
+      "type": "timeseries"
+    },
+
+    { "collapsed": false, "gridPos": { "h": 1, "w": 24, "x": 0, "y": 20 }, "id": 102, "title": "C. Upstream & Load Balancing", "type": "row" },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "min": 0, "max": 1, "mappings": [{ "type": "value", "options": { "0": { "text": "Unhealthy", "color": "red" }, "1": { "text": "Healthy", "color": "green" } } }] }, "overrides": [] },
+      "gridPos": { "h": 6, "w": 8, "x": 0, "y": 21 },
+      "id": 8,
+      "targets": [{ "expr": "gateway_upstream_instance_health", "legendFormat": "{{upstream_id}}/{{instance_id}}", "refId": "A" }],
+      "title": "Upstream Instance Health",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "reqps", "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 15 } }, "overrides": [] },
+      "gridPos": { "h": 6, "w": 8, "x": 8, "y": 21 },
+      "id": 9,
+      "targets": [{ "expr": "rate(gateway_load_balancer_selections_total[5m])", "legendFormat": "{{instance_id}} ({{strategy}})", "refId": "A" }],
+      "title": "Load Balancer Selections / sec",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "short", "custom": { "drawStyle": "line", "lineWidth": 2 } }, "overrides": [] },
+      "gridPos": { "h": 6, "w": 8, "x": 16, "y": 21 },
+      "id": 10,
+      "targets": [
+        { "expr": "increase(gateway_upstream_errors_total[5m])", "legendFormat": "Errors ({{error_type}})", "refId": "A" },
+        { "expr": "increase(gateway_upstream_timeouts_total[5m])", "legendFormat": "Timeouts", "refId": "B" },
+        { "expr": "increase(gateway_proxy_retries_total[5m])", "legendFormat": "Retries", "refId": "C" },
+        { "expr": "increase(gateway_proxy_failovers_total[5m])", "legendFormat": "Failovers", "refId": "D" }
+      ],
+      "title": "Upstream Errors, Timeouts, Retries & Failovers (5m)",
+      "type": "timeseries"
+    },
+
+    { "collapsed": false, "gridPos": { "h": 1, "w": 24, "x": 0, "y": 27 }, "id": 103, "title": "D. Circuit Breakers", "type": "row" },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "mappings": [{ "type": "value", "options": { "0": { "text": "CLOSED", "color": "green" }, "1": { "text": "OPEN", "color": "red" }, "2": { "text": "HALF_OPEN", "color": "yellow" } } }] }, "overrides": [] },
+      "gridPos": { "h": 5, "w": 12, "x": 0, "y": 28 },
+      "id": 11,
+      "targets": [{ "expr": "gateway_upstream_circuit_breaker_state", "legendFormat": "{{upstream_id}}/{{instance_id}}", "refId": "A" }],
+      "title": "Per-Instance Circuit Breaker State",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "short", "custom": { "drawStyle": "bars", "fillOpacity": 60 } }, "overrides": [] },
+      "gridPos": { "h": 5, "w": 12, "x": 12, "y": 28 },
+      "id": 12,
+      "targets": [{ "expr": "increase(gateway_upstream_circuit_breaker_transitions_total[15m])", "legendFormat": "{{instance_id}} -> {{to_state}}", "refId": "A" }],
+      "title": "Circuit Breaker State Transitions (15m)",
+      "type": "timeseries"
+    },
+
+    { "collapsed": false, "gridPos": { "h": 1, "w": 24, "x": 0, "y": 33 }, "id": 104, "title": "E. Redis & Rate Limiting", "type": "row" },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "mappings": [{ "type": "value", "options": { "0": { "text": "CLOSED", "color": "green" }, "1": { "text": "OPEN", "color": "red" } } }] }, "overrides": [] },
+      "gridPos": { "h": 6, "w": 8, "x": 0, "y": 34 },
+      "id": 13,
+      "targets": [{ "expr": "redis_circuit_breaker_state", "legendFormat": "Redis CB", "refId": "A" }],
+      "title": "Redis Circuit Breaker State",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "short", "custom": { "drawStyle": "line", "lineWidth": 2 } }, "overrides": [] },
+      "gridPos": { "h": 6, "w": 16, "x": 8, "y": 34 },
+      "id": 14,
+      "targets": [
+        { "expr": "increase(rate_limit_hits_total[5m])", "legendFormat": "Rate Limit 429 ({{path}})", "refId": "A" },
+        { "expr": "increase(rate_limit_redis_failures_total[5m])", "legendFormat": "Redis Failures", "refId": "B" },
+        { "expr": "increase(rate_limit_fallback_total[5m])", "legendFormat": "Fallback ({{mode}}/{{outcome}})", "refId": "C" }
+      ],
+      "title": "Rate-Limit Decisions, Redis Failures & Fallback Activity (5m)",
+      "type": "timeseries"
+    },
+
+    { "collapsed": false, "gridPos": { "h": 1, "w": 24, "x": 0, "y": 40 }, "id": 105, "title": "F. Background Workers & Queues", "type": "row" },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "mappings": [{ "type": "value", "options": { "0": { "text": "Stopped", "color": "red" }, "1": { "text": "Running", "color": "green" } } }] }, "overrides": [] },
+      "gridPos": { "h": 5, "w": 8, "x": 0, "y": 41 },
+      "id": 15,
+      "targets": [{ "expr": "worker_running", "legendFormat": "{{worker}}", "refId": "A" }],
+      "title": "Background Worker Status",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "short", "custom": { "drawStyle": "line", "lineWidth": 2 } }, "overrides": [] },
+      "gridPos": { "h": 5, "w": 16, "x": 8, "y": 41 },
+      "id": 16,
+      "targets": [
+        { "expr": "log_queue_size", "legendFormat": "Log Queue Depth", "refId": "A" },
+        { "expr": "increase(log_queue_dropped_total[5m])", "legendFormat": "Dropped Logs (5m)", "refId": "B" },
+        { "expr": "increase(log_flush_failures_total[5m])", "legendFormat": "Flush Failures (5m)", "refId": "C" },
+        { "expr": "increase(aggregation_failures_total[5m])", "legendFormat": "Aggregation Failures (5m)", "refId": "D" }
+      ],
+      "title": "Log Queue Depth & Worker Failure Counters",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": ["sentinelstack", "api-gateway", "prometheus"],
+  "templating": { "list": [] },
+  "time": { "from": "now-1h", "to": "now" },
+  "timezone": "browser",
+  "title": "SentinelStack Gateway Observability",
+  "uid": "sentinelstack-gateway-overview",
+  "version": 1
+}
