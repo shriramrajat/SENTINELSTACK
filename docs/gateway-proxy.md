@@ -73,8 +73,10 @@ Single-instance upstreams (`{"id": "users", "base_url": "http://users:8000"}`) r
 ## Operational Limitations
 - Load-balancer cursors, health state, and per-instance circuit breakers are **process-local** per Uvicorn worker (no cross-worker Redis state sharing).
 
-## Local Testing
+## Local Testing & Benchmarks
 ```bash
 pytest tests/unit/test_proxy.py tests/unit/test_upstream_resilience.py -v
-pytest tests/integration/test_proxy_integration.py tests/integration/test_multi_upstream_integration.py -v
+pytest tests/integration/test_proxy_integration.py tests/integration/test_multi_upstream_integration.py tests/integration/test_phase4_stress.py -v
+python benchmarks/run_proxy_benchmark.py --users 40 --spawn-rate 20 --warmup 3s --run-time 15s
 ```
+See [docs/performance.md](performance.md) for Phase 4 connection-pool defaults (`PROXY_MAX_CONNECTIONS=100`, `PROXY_MAX_KEEPALIVE_CONNECTIONS=20`), pure ASGI middleware details, and benchmark results.

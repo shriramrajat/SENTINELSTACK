@@ -40,6 +40,8 @@ SentinelStack exposes Prometheus metrics at `GET /metrics` (scraped every 5s in 
 
 ## Dashboard Interpretation
 - **Traffic & Error Rate:** Use `rate(http_requests_total[1m])` grouped by `status_code` (`5xx` vs `429` vs `2xx`).
+- **Latency:** Use `histogram_quantile(0.95, sum(rate(gateway_proxy_request_duration_seconds_bucket[1m])) by (le, route_id))` to track proxy p95 latency per route without unbounded label cardinality.
+- **Pool & Upstream Saturation:** Monitor `gateway_active_proxy_requests` alongside `gateway_upstream_timeouts_total` and `gateway_no_healthy_upstream_total`.
 - **Redis Degradation:** Watch `redis_circuit_breaker_state == 1` alongside `rate(rate_limit_fallback_total[1m])` to distinguish normal `429` traffic from degraded fallback/fail-closed behavior.
 - **Worker & Queue Health:** `worker_running == 0` indicates a stopped worker; rising `log_queue_dropped_total` or `log_flush_failures_total` indicates database write backpressure.
 
