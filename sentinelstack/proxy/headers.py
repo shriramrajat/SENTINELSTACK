@@ -1,3 +1,4 @@
+from functools import lru_cache
 from typing import Iterable, List, Optional, Tuple
 from urllib.parse import urlsplit
 from starlette.datastructures import Headers
@@ -27,17 +28,12 @@ FORWARDING_HEADERS_TO_STRIP = frozenset({
 })
 
 AUTH_HEADERS = frozenset({"authorization", "cookie", "set-cookie"})
+_BASE_BLOCKED_REQUEST_HEADERS = HOP_BY_HOP_HEADERS | FORWARDING_HEADERS_TO_STRIP | {"host"}
 
 
-def _parse_connection_tokens(headers: Iterable[Tuple[str, str]]) -> set[str]:
-    tokens: set[str] = set()
-    for name, value in headers:
-        if name.lower() == "connection":
-            for part in value.split(","):
-                token = part.strip().lower()
-                if token:
-                    tokens.add(token)
-    return tokens
+@lru_cache(maxsize=256)
+def _upstream_netloc(upstream_base_url: str) -> str:
+    return urlsplit(upstream_base_url).netloc
 
 
 def build_upstream_headers(
@@ -54,31 +50,47 @@ def build_upstream_headers(
     Build sanitized request headers to forward to an upstream service.
     - Strips hop-by-hop headers (including those named in `Connection`).
     - Strips client-supplied forwarding headers (`X-Forwarded-*`, `Forwarded`, `Fly-Client-IP`).
-    - Strips `Content-Length` (recomputed/streamed by httpx).
+    - Strips `Content-Length` when `Transfer-Encoding` is present.
     - Sets `Host` to upstream netloc unless `preserve_host=True`.
     - Sets `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`, and `X-Request-ID`.
     """
-    raw_items = list(incoming_headers.items())
-    dynamic_hop_by_hop = _parse_connection_tokens(raw_items)
-    blocked = HOP_BY_HOP_HEADERS | dynamic_hop_by_hop | FORWARDING_HEADERS_TO_STRIP | {"host"}
-    if any(k.lower() == "transfer-encoding" for k, _ in raw_items):
-        blocked = blocked | {"content-length"}
-    if not forward_auth_headers:
-        blocked = blocked | AUTH_HEADERS
-
-    out: List[Tuple[str, str]] = []
+    dynamic_hop_by_hop: Optional[set[str]] = None
+    has_transfer_encoding = False
     original_host: Optional[str] = None
+    candidates: List[Tuple[str, str, str]] = []
 
-    for name, value in raw_items:
+    for name, value in incoming_headers.items():
         lower = name.lower()
-        if lower == "host" and original_host is None:
-            original_host = value
-        if lower in blocked:
+        if lower == "host":
+            if original_host is None:
+                original_host = value
             continue
-        out.append((name, value))
+        if lower == "connection":
+            if dynamic_hop_by_hop is None:
+                dynamic_hop_by_hop = set()
+            for part in value.split(","):
+                token = part.strip().lower()
+                if token:
+                    dynamic_hop_by_hop.add(token)
+            continue
+        if lower == "transfer-encoding":
+            has_transfer_encoding = True
+            continue
+        if lower in _BASE_BLOCKED_REQUEST_HEADERS:
+            continue
+        if not forward_auth_headers and lower in AUTH_HEADERS:
+            continue
+        candidates.append((lower, name, value))
 
-    upstream_host = urlsplit(upstream_base_url).netloc
-    target_host = original_host if (preserve_host and original_host) else upstream_host
+    if dynamic_hop_by_hop or has_transfer_encoding:
+        extra_blocked = dynamic_hop_by_hop or set()
+        if has_transfer_encoding:
+            extra_blocked.add("content-length")
+        out = [(name, value) for lower, name, value in candidates if lower not in extra_blocked]
+    else:
+        out = [(name, value) for _, name, value in candidates]
+
+    target_host = original_host if (preserve_host and original_host) else _upstream_netloc(upstream_base_url)
     out.append(("Host", target_host))
 
     if client_ip and client_ip != "unknown":
@@ -99,12 +111,31 @@ def filter_upstream_response_headers(
     Removes hop-by-hop headers and `Content-Length` when `Transfer-Encoding` was
     chunked so Starlette/Uvicorn frames the streamed response cleanly.
     """
-    raw_items = list(upstream_headers)
-    dynamic_hop_by_hop = _parse_connection_tokens(raw_items)
-    blocked = HOP_BY_HOP_HEADERS | dynamic_hop_by_hop
+    dynamic_hop_by_hop: Optional[set[str]] = None
+    has_transfer_encoding = False
+    candidates: List[Tuple[str, str, str]] = []
 
-    has_transfer_encoding = any(k.lower() == "transfer-encoding" for k, _ in raw_items)
-    if has_transfer_encoding:
-        blocked = blocked | {"content-length"}
+    for name, value in upstream_headers:
+        lower = name.lower()
+        if lower == "connection":
+            if dynamic_hop_by_hop is None:
+                dynamic_hop_by_hop = set()
+            for part in value.split(","):
+                token = part.strip().lower()
+                if token:
+                    dynamic_hop_by_hop.add(token)
+            continue
+        if lower == "transfer-encoding":
+            has_transfer_encoding = True
+            continue
+        if lower in HOP_BY_HOP_HEADERS:
+            continue
+        candidates.append((lower, name, value))
 
-    return [(k, v) for k, v in raw_items if k.lower() not in blocked]
+    if dynamic_hop_by_hop or has_transfer_encoding:
+        extra_blocked = dynamic_hop_by_hop or set()
+        if has_transfer_encoding:
+            extra_blocked.add("content-length")
+        return [(name, value) for lower, name, value in candidates if lower not in extra_blocked]
+
+    return [(name, value) for _, name, value in candidates]

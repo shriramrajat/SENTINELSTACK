@@ -398,6 +398,9 @@ class RouteRegistry:
         self.routes: Tuple[RouteConfig, ...] = tuple(
             sorted(validated_routes, key=_route_sort_key)
         )
+        self._route_entries: Tuple[Tuple[RouteConfig, str], ...] = tuple(
+            (r, _normalize_pattern_key(r.path_prefix)) for r in self.routes
+        )
 
     @classmethod
     def from_json_strings(cls, upstreams_json: str, routes_json: str) -> "RouteRegistry":
@@ -425,13 +428,13 @@ class RouteRegistry:
             (None, ()) if no route matches `path` (404).
         """
         norm_method = method.strip().upper()
-        path_matched_routes: List[Tuple[RouteConfig, str, Dict[str, str]]] = []
+        path_matched_routes: List[Tuple[RouteConfig, str, str, Dict[str, str]]] = []
 
-        for route in self.routes:
+        for route, norm_pattern in self._route_entries:
             match = _match_prefix(route.path_prefix, path)
             if match is not None:
                 matched_prefix, params = match
-                path_matched_routes.append((route, matched_prefix, params))
+                path_matched_routes.append((route, norm_pattern, matched_prefix, params))
 
         if not path_matched_routes:
             return None, ()
@@ -439,11 +442,11 @@ class RouteRegistry:
         # Pick the highest-precedence structural path match; if method matches, return it.
         # Multiple routes with the same structural pattern (e.g. '/users/{id}' and
         # '/users/{user_id}') and disjoint methods are all checked before returning 405.
-        top_norm_pattern = _normalize_pattern_key(path_matched_routes[0][0].path_prefix)
+        top_norm_pattern = path_matched_routes[0][1]
         allowed_methods: List[str] = []
 
-        for route, matched_prefix, params in path_matched_routes:
-            if _normalize_pattern_key(route.path_prefix) != top_norm_pattern:
+        for route, norm_pattern, matched_prefix, params in path_matched_routes:
+            if norm_pattern != top_norm_pattern:
                 break
             if norm_method in route.methods:
                 return (

@@ -98,6 +98,46 @@ class TestLogWorkerReliability:
         assert svc.is_running is False
         assert WORKER_RUNNING.labels(worker="log")._value.get() == 0
 
+    async def test_flush_batch_yields_to_event_loop_and_handles_concurrent_enqueues(self):
+        svc = LogService(maxsize=5)
+        before_dropped = LOG_QUEUE_DROPPED_TOTAL._value.get()
+        for i in range(12):
+            svc.log_request({"request_id": f"r-{i}"})
+        assert svc.queue.qsize() == 5
+        assert LOG_QUEUE_DROPPED_TOTAL._value.get() == before_dropped + 7
+
+        io_started = asyncio.Event()
+        release_io = asyncio.Event()
+        concurrent_progress = 0
+
+        async def _slow_async_commit():
+            io_started.set()
+            await release_io.wait()
+
+        mock_db = AsyncMock()
+        mock_db.commit.side_effect = _slow_async_commit
+        mock_cm = AsyncMock()
+        mock_cm.__aenter__.return_value = mock_db
+        mock_cm.__aexit__.return_value = False
+
+        async def _other_loop_work():
+            nonlocal concurrent_progress
+            await io_started.wait()
+            for _ in range(5):
+                concurrent_progress += 1
+                await asyncio.sleep(0)
+            release_io.set()
+
+        with patch("sentinelstack.logging.service.AsyncSessionLocal", return_value=mock_cm):
+            await asyncio.gather(
+                svc._flush_batch([{"request_id": "b1"}]),
+                _other_loop_work(),
+            )
+
+        assert concurrent_progress == 5
+        mock_db.execute.assert_awaited_once()
+        mock_cm.__aexit__.assert_awaited_once()
+
 
 @pytest.mark.asyncio
 class TestAggregationWorkerReliability:

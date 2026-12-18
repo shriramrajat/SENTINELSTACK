@@ -3,10 +3,11 @@ import time
 import datetime
 
 from redis.exceptions import RedisError
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.datastructures import MutableHeaders
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Match
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from jose import jwt, JWTError
 
 from sentinelstack.config import settings
@@ -70,9 +71,19 @@ def resolve_route_label(request: Request) -> str:
     return "unmatched"
 
 
-class RequestContextMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next):
-        start_time = time.time()
+class RequestContextMiddleware:
+    """Pure ASGI middleware for request context, trusted IP, JWT, rate limiting, metrics, and logging."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        start_time = time.perf_counter()
+        request = Request(scope)
 
         # 1. Generate Request ID & Resolve Trusted Client IP
         request_id = str(uuid.uuid4())
@@ -94,7 +105,7 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
                 payload = jwt.decode(
                     token,
                     settings.SECRET_KEY,
-                    algorithms=[settings.ALGORITHM]
+                    algorithms=[settings.ALGORITHM],
                 )
                 user_id = payload.get("sub")
                 role = payload.get("role")
@@ -111,7 +122,7 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
             role=role,
             tier=tier,
             path=request.url.path,
-            method=request.method
+            method=request.method,
         )
         ctx_token = set_context(ctx)
 
@@ -120,8 +131,6 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
 
         try:
             # 4. Rate Limit Check (Identity-Aware)
-            # Skipped for infrastructure endpoints and read-only observability paths.
-            # NOTE: /ai/* is intentionally included in rate limiting to prevent abuse.
             if ctx.path not in ["/health", "/docs", "/openapi.json", "/metrics"] and \
                not ctx.path.startswith(("/stats", "/dashboard", "/static")):
 
@@ -133,11 +142,13 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
                         if not allowed:
                             status_code = 429
                             RATE_LIMIT_HITS.labels(path=resolve_route_label(request)).inc()
-                            return JSONResponse(
+                            resp = JSONResponse(
                                 status_code=429,
                                 content={"detail": "Rate limit exceeded"},
                                 headers=headers,
                             )
+                            await resp(scope, receive, send)
+                            return
                     except (RedisError, TimeoutError, ConnectionError, OSError) as exc:
                         RATE_LIMIT_REDIS_FAILURES_TOTAL.inc()
                         await redis_circuit_breaker.record_failure(exc)
@@ -154,11 +165,13 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
                         status_code = 503
                         RATE_LIMIT_FALLBACK_TOTAL.labels(mode="fail_closed", outcome="rejected").inc()
                         retry_after = str(max(1, int(settings.REDIS_CIRCUIT_BREAKER_SECONDS)))
-                        return JSONResponse(
+                        resp = JSONResponse(
                             status_code=503,
                             content={"detail": "Rate limiting service unavailable."},
                             headers={"Retry-After": retry_after},
                         )
+                        await resp(scope, receive, send)
+                        return
                     if mode == "fail_open":
                         RATE_LIMIT_FALLBACK_TOTAL.labels(mode="fail_open", outcome="allowed").inc()
                     else:
@@ -167,7 +180,7 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
                             status_code = 429
                             RATE_LIMIT_HITS.labels(path=resolve_route_label(request)).inc()
                             RATE_LIMIT_FALLBACK_TOTAL.labels(mode="fallback", outcome="rejected").inc()
-                            return JSONResponse(
+                            resp = JSONResponse(
                                 status_code=429,
                                 content={"detail": "Emergency rate limit exceeded. Service degraded."},
                                 headers={
@@ -177,44 +190,47 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
                                     "Retry-After": "6",
                                 },
                             )
+                            await resp(scope, receive, send)
+                            return
                         RATE_LIMIT_FALLBACK_TOTAL.labels(mode="fallback", outcome="allowed").inc()
 
-            # 5. Process Request
-            response = await call_next(request)
-            status_code = response.status_code
-            response.headers["X-Request-ID"] = request_id
-            if used_fallback_limiter:
-                response.headers["X-RateLimit-Fallback"] = "True"
-            return response
+            # 5. Process Request (pure ASGI send wrapper preserves streaming backpressure)
+            async def send_wrapper(message: Message) -> None:
+                nonlocal status_code
+                if message["type"] == "http.response.start":
+                    status_code = message["status"]
+                    headers = MutableHeaders(scope=message)
+                    headers["X-Request-ID"] = request_id
+                    if used_fallback_limiter:
+                        headers["X-RateLimit-Fallback"] = "True"
+                await send(message)
+
+            await self.app(scope, receive, send_wrapper)
 
         except Exception as exc:
             # 6. Capture internal errors
             status_code = 500
             SYSTEM_ERRORS.labels(
                 path=resolve_route_label(request),
-                error_type=type(exc).__name__
+                error_type=type(exc).__name__,
             ).inc()
-            raise exc
+            raise
 
         finally:
             # 7. Metrics & Logging (always runs)
-            duration = time.time() - start_time
+            duration = time.perf_counter() - start_time
             route_label = resolve_route_label(request)
 
             HTTP_REQUESTS_TOTAL.labels(
                 method=ctx.method,
                 path=route_label,
-                status_code=status_code
+                status_code=status_code,
             ).inc()
 
             HTTP_REQUEST_DURATION_SECONDS.labels(
                 method=ctx.method,
-                path=route_label
+                path=route_label,
             ).observe(duration)
-
-            # Snapshot log queue depth for the gauge
-            if hasattr(log_service, "queue"):
-                LOG_QUEUE_SIZE.set(log_service.queue.qsize())
 
             # Async logging — fire-and-forget, never blocks the request
             if ctx.path not in ["/health", "/metrics"]:
@@ -230,5 +246,7 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
                     "error_flag": status_code >= 400,
                 }
                 log_service.log_request(log_data)
+            elif hasattr(log_service, "queue"):
+                LOG_QUEUE_SIZE.set(log_service.queue.qsize())
 
             reset_context(ctx_token)

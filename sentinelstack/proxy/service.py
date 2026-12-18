@@ -1,9 +1,10 @@
 import asyncio
+from functools import lru_cache
 import logging
 import time
 from typing import AsyncIterator, Optional, Union
 import httpx
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
 from sentinelstack.config import settings
@@ -55,17 +56,24 @@ def create_proxy_client() -> httpx.AsyncClient:
     )
 
 
+@lru_cache(maxsize=64)
+def _build_timeout(
+    connect: float, read: float, write: float, pool: float
+) -> httpx.Timeout:
+    return httpx.Timeout(connect=connect, read=read, write=write, pool=pool)
+
+
 def resolve_timeout(matched: MatchedRoute) -> httpx.Timeout:
     """Resolve effective timeout: route override -> upstream override -> global defaults."""
     override = matched.route.timeout_seconds or matched.upstream.timeout_seconds
     if override is not None:
-        return httpx.Timeout(
+        return _build_timeout(
             connect=min(settings.PROXY_CONNECT_TIMEOUT_SECONDS, override),
             read=override,
             write=override,
             pool=settings.PROXY_POOL_TIMEOUT_SECONDS,
         )
-    return httpx.Timeout(
+    return _build_timeout(
         connect=settings.PROXY_CONNECT_TIMEOUT_SECONDS,
         read=settings.PROXY_READ_TIMEOUT_SECONDS,
         write=settings.PROXY_WRITE_TIMEOUT_SECONDS,
@@ -310,6 +318,25 @@ class ProxyService:
                     type(exc).__name__,
                 )
                 return last_failure_response
+            except ClientDisconnect:
+                await instance.circuit_breaker.release_probe()
+                duration = time.monotonic() - overall_start
+                GATEWAY_PROXY_REQUESTS_TOTAL.labels(
+                    route_id=route_id,
+                    upstream_id=upstream_id,
+                    method=method,
+                    status_class="4xx",
+                ).inc()
+                GATEWAY_PROXY_REQUEST_DURATION_SECONDS.labels(
+                    route_id=route_id, upstream_id=upstream_id, method=method
+                ).observe(duration)
+                logger.info(
+                    "Downstream client disconnected during request body streaming request_id=%s route_id=%s upstream_id=%s",
+                    request_id,
+                    route_id,
+                    upstream_id,
+                )
+                return Response(status_code=499)
             except BaseException:
                 await instance.circuit_breaker.release_probe()
                 raise
