@@ -91,6 +91,9 @@ class TestDeploymentManifests:
         assert "--port $PORT" in svc["startCommand"]
         assert "--workers 1" in svc["startCommand"]
         assert "alembic" not in svc["startCommand"]
+        upstream_svcs = [s for s in data["services"] if s["name"].startswith("sentinelstack-upstream-")]
+        assert len(upstream_svcs) == 2
+        assert all(u["plan"] == "free" and u["healthCheckPath"] == "/health" for u in upstream_svcs)
 
     def test_vercel_config_is_valid_json(self):
         vercel_file = ROOT / "frontend" / "vercel.json"

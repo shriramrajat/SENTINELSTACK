@@ -34,3 +34,27 @@ services:
         sync: false
       - key: PROXY_ROUTES
         sync: false
+
+  - type: web
+    name: sentinelstack-upstream-1
+    runtime: python
+    plan: free
+    autoDeploy: false
+    buildCommand: pip install fastapi uvicorn
+    startCommand: uvicorn test_upstream.app:app --host 0.0.0.0 --port $PORT --workers 1
+    healthCheckPath: /health
+    envVars:
+      - key: INSTANCE_ID
+        value: upstream-1
+
+  - type: web
+    name: sentinelstack-upstream-2
+    runtime: python
+    plan: free
+    autoDeploy: false
+    buildCommand: pip install fastapi uvicorn
+    startCommand: uvicorn test_upstream.app:app --host 0.0.0.0 --port $PORT --workers 1
+    healthCheckPath: /health
+    envVars:
+      - key: INSTANCE_ID
+        value: upstream-2

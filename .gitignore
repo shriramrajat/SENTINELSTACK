@@ -1,6 +1,7 @@
 # Environment & Secrets (NEVER COMMIT THESE)
 .env
 .env.prod
+.env.cloud.local
 .env.*
 !.env.example
 !.env.prod.example
