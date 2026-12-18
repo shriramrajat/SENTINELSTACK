@@ -9,7 +9,7 @@ from alembic import context
 
 # IMPORT OUR APPLICATION CONFIG & MODELS
 from sentinelstack.config import settings
-from sentinelstack.database import Base
+from sentinelstack.database import Base, prepare_asyncpg_url_and_connect_args
 from sentinelstack.auth.models import User  # Must import models so Alembic 'sees' them
 from sentinelstack.logging.models import RequestLog
 from sentinelstack.aggregation.models import RequestMetric
@@ -24,9 +24,11 @@ config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-# Set the SQLAlchemy URL from our settings (environment variables!)
-# We MUST escape '%' to '%%' because Alembic uses configparser which interprets '%' for interpolation.
-escaped_url = settings.DATABASE_URL.replace("%", "%%")
+# Normalize DATABASE_URL for asyncpg (strip sslmode/channel_binding) and escape '%' for configparser.
+_alembic_db_url, _alembic_connect_args = prepare_asyncpg_url_and_connect_args(
+    settings.DATABASE_URL, settings.ENV
+)
+escaped_url = _alembic_db_url.replace("%", "%%")
 config.set_main_option("sqlalchemy.url", escaped_url)
 
 # target_metadata is what allows autogenerate to see the difference between
@@ -70,10 +72,7 @@ async def run_async_migrations() -> None:
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
-        connect_args={
-            "statement_cache_size": 0,
-            "prepared_statement_cache_size": 0,
-        },
+        connect_args=_alembic_connect_args,
     )
 
     async with connectable.connect() as connection:

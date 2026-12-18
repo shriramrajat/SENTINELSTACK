@@ -39,7 +39,8 @@ async function proxyRequest(
   if (contentType) headers.set("content-type", contentType);
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 15_000);
+  const timeoutMs = Number(process.env.GATEWAY_TIMEOUT_MS || "45000");
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
     const body =

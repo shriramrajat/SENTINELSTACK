@@ -1,0 +1,36 @@
+services:
+  - type: web
+    name: sentinelstack-gateway
+    runtime: python
+    plan: free
+    autoDeploy: false
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn sentinelstack.gateway.main:app --host 0.0.0.0 --port $PORT --workers 1 --timeout-keep-alive 30
+    healthCheckPath: /health
+    envVars:
+      - key: ENV
+        value: production
+      - key: APP_NAME
+        value: SentinelStack
+      - key: RATE_LIMIT_FAILURE_MODE
+        value: fallback
+      - key: REDIS_CIRCUIT_BREAKER_SECONDS
+        value: "5"
+      - key: PROXY_MAX_CONNECTIONS
+        value: "100"
+      - key: PROXY_MAX_KEEPALIVE_CONNECTIONS
+        value: "20"
+      - key: TRUST_FLY_CLIENT_IP
+        value: "false"
+      - key: SECRET_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: PROXY_UPSTREAMS
+        sync: false
+      - key: PROXY_ROUTES
+        sync: false

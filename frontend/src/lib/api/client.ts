@@ -27,7 +27,7 @@ export class ApiError extends Error {
 }
 
 const DEFAULT_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL || "/api/gateway";
-const DEFAULT_TIMEOUT_MS = 10_000;
+const DEFAULT_TIMEOUT_MS = 45_000;
 
 let authToken: string | null = null;
 const TOKEN_STORAGE_KEY = "sentinelstack_console_token";
